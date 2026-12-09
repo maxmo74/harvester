@@ -1979,6 +1979,8 @@ func showClusterNetworkPage(c *Console) error {
 		c,
 		clusterServiceCIDRPanel,
 		clusterDNSPanel,
+		clusterNodeCIDRMaskPanel,
+		clusterMaxPodsPanel,
 		clusterNetworkNotePanel,
 		clusterNetworkValidatorPanel,
 		clusterPodCIDRPanel)
@@ -1991,6 +1993,8 @@ func addClusterNetworkPanel(c *Console) error {
 			clusterPodCIDRPanel,
 			clusterServiceCIDRPanel,
 			clusterDNSPanel,
+			clusterNodeCIDRMaskPanel,
+			clusterMaxPodsPanel,
 			clusterNetworkNotePanel,
 			clusterNetworkValidatorPanel)
 	}
@@ -2069,6 +2073,40 @@ func addClusterNetworkPanel(c *Console) error {
 		return nil
 	}
 
+	// set up the per-node pod CIDR prefix input panel
+	nodeCIDRMaskInput, err := widgets.NewInput(
+		c.Gui,
+		clusterNodeCIDRMaskPanel,
+		clusterNodeCIDRMaskLabel,
+		false)
+	if err != nil {
+		return err
+	}
+	nodeCIDRMaskInput.PreShow = func() error {
+		c.Cursor = true
+		if c.config.NodeCIDRMaskSize != 0 {
+			nodeCIDRMaskInput.Value = strconv.Itoa(c.config.NodeCIDRMaskSize)
+		}
+		return nil
+	}
+
+	// set up the max pods per node input panel
+	maxPodsInput, err := widgets.NewInput(
+		c.Gui,
+		clusterMaxPodsPanel,
+		clusterMaxPodsLabel,
+		false)
+	if err != nil {
+		return err
+	}
+	maxPodsInput.PreShow = func() error {
+		c.Cursor = true
+		if c.config.MaxPods != 0 {
+			maxPodsInput.Value = strconv.Itoa(c.config.MaxPods)
+		}
+		return nil
+	}
+
 	// define inputs validators
 	validateCIDR := func(cidr string) error {
 		cidr = strings.TrimSpace(cidr)
@@ -2106,6 +2144,36 @@ func addClusterNetworkPanel(c *Console) error {
 			return fmt.Errorf("invalid cluster DNS IP: %s is not in the service CIDR %s", ip, serviceCIDR)
 		}
 
+		return nil
+	}
+
+	validateNodeCIDRMask := func(s string) error {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return fmt.Errorf("must be a number (e.g. 22 for /22)")
+		}
+		if n < config.MinNodeCIDRMaskSize || n > config.MaxNodeCIDRMaskSize {
+			return fmt.Errorf("must be one of /24, /23, /22, /21")
+		}
+		return nil
+	}
+
+	validateMaxPods := func(s string) error {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("must be a positive integer")
+		}
+		if n > config.MaxPodsCeiling {
+			return fmt.Errorf("must not exceed %d (prototype ceiling)", config.MaxPodsCeiling)
+		}
 		return nil
 	}
 
@@ -2166,6 +2234,50 @@ func addClusterNetworkPanel(c *Console) error {
 		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
 			return err
 		}
+		return showNext(c, clusterNodeCIDRMaskPanel)
+	}
+
+	nodeCIDRMaskConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
+		raw, err := nodeCIDRMaskInput.GetData()
+		if err != nil {
+			return err
+		}
+		if err = validateNodeCIDRMask(raw); err != nil {
+			return c.setContentByName(clusterNetworkValidatorPanel, fmt.Sprintf("Invalid per-node prefix: %s", err))
+		}
+		if strings.TrimSpace(raw) == "" {
+			c.config.NodeCIDRMaskSize = 0
+		} else {
+			n, _ := strconv.Atoi(strings.TrimSpace(raw))
+			c.config.NodeCIDRMaskSize = n
+		}
+		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
+			return err
+		}
+		return showNext(c, clusterMaxPodsPanel)
+	}
+
+	maxPodsConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
+		raw, err := maxPodsInput.GetData()
+		if err != nil {
+			return err
+		}
+		if err = validateMaxPods(raw); err != nil {
+			return c.setContentByName(clusterNetworkValidatorPanel, fmt.Sprintf("Invalid max pods: %s", err))
+		}
+		if strings.TrimSpace(raw) == "" {
+			c.config.MaxPods = 0
+		} else {
+			n, _ := strconv.Atoi(strings.TrimSpace(raw))
+			c.config.MaxPods = n
+		}
+		// cross-field capacity + consistency validation against the pod CIDR pool
+		if err = c.config.ValidateClusterNetworking(); err != nil {
+			return c.setContentByName(clusterNetworkValidatorPanel, err.Error())
+		}
+		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
+			return err
+		}
 		return nextPage()
 	}
 
@@ -2200,6 +2312,28 @@ func addClusterNetworkPanel(c *Console) error {
 	}
 	setLocation(dnsInput, 3)
 	c.AddElement(clusterDNSPanel, dnsInput)
+
+	nodeCIDRMaskInput.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
+		gocui.KeyEsc: prevPage,
+		gocui.KeyArrowUp: func(_ *gocui.Gui, _ *gocui.View) error {
+			return showNext(c, clusterDNSPanel)
+		},
+		gocui.KeyArrowDown: nodeCIDRMaskConfirm,
+		gocui.KeyEnter:     nodeCIDRMaskConfirm,
+	}
+	setLocation(nodeCIDRMaskInput, 3)
+	c.AddElement(clusterNodeCIDRMaskPanel, nodeCIDRMaskInput)
+
+	maxPodsInput.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
+		gocui.KeyEsc: prevPage,
+		gocui.KeyArrowUp: func(_ *gocui.Gui, _ *gocui.View) error {
+			return showNext(c, clusterNodeCIDRMaskPanel)
+		},
+		gocui.KeyArrowDown: maxPodsConfirm,
+		gocui.KeyEnter:     maxPodsConfirm,
+	}
+	setLocation(maxPodsInput, 3)
+	c.AddElement(clusterMaxPodsPanel, maxPodsInput)
 
 	// set up notes panels
 	notePanel := widgets.NewPanel(c.Gui, clusterNetworkNotePanel)

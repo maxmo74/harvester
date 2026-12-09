@@ -36,7 +36,22 @@ const (
 	SingleDiskMinSizeGiB   uint64 = 250
 	MultipleDiskMinSizeGiB uint64 = 180
 	HardMinDataDiskSizeGiB uint64 = 50
-	MaxPods                       = 200
+	MaxPods                       = 200 // default kubelet max-pods per node
+
+	// Experimental (private prototype): configurable per-node pod CIDR prefix and
+	// kubelet max-pods. The defaults below preserve upstream behaviour whenever the
+	// new options are omitted.
+	DefaultNodeCIDRMaskSize = 24
+	MinNodeCIDRMaskSize     = 21
+	MaxNodeCIDRMaskSize     = 24
+	// MaxPodsCeiling is a PROTOTYPE ceiling, not a supported or benchmarked density.
+	MaxPodsCeiling = 1000
+	// podCIDRAddressReserve is a conservative per-node address reservation used only
+	// for capacity validation (host-local/Flannel reserve network, broadcast, gateway
+	// and slack). Proposed policy, not an upstream requirement.
+	podCIDRAddressReserve = 16
+	// defaultClusterPodCIDR mirrors the value rendered when cluster_pod_cidr is unset.
+	defaultClusterPodCIDR = "10.52.0.0/16"
 )
 
 // refer: https://github.com/harvester/harvester/blob/master/pkg/settings/settings.go
@@ -166,6 +181,12 @@ type Install struct {
 	ClusterDNS         string `json:"clusterDns,omitempty"`
 	ClusterPodCIDR     string `json:"clusterPodCidr,omitempty"`
 	ClusterServiceCIDR string `json:"clusterServiceCidr,omitempty"`
+	// NodeCIDRMaskSize is the IPv4 per-node pod CIDR prefix length (e.g. 22 for /22).
+	// 0 means unset and preserves the upstream default (/24). Accepted: 21..24.
+	NodeCIDRMaskSize int `json:"nodeCidrMaskSize,omitempty"`
+	// MaxPods is the kubelet max-pods per node. 0 means unset and preserves the
+	// upstream default (200).
+	MaxPods int `json:"maxPods,omitempty"`
 
 	ForceEFI      bool     `json:"forceEfi,omitempty"`
 	Device        string   `json:"device,omitempty"`
@@ -390,7 +411,7 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
 	}
 
 	var args = []string{
-		fmt.Sprintf("max-pods=%d", MaxPods),
+		fmt.Sprintf("max-pods=%d", c.EffectiveMaxPods()),
 	}
 
 	if len(labelStrs) > 0 {
@@ -408,12 +429,101 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
 
 // make system:kube cpu reservation ration 2:3
 func (c *HarvesterConfig) GetSystemReserved() string {
-	return fmt.Sprintf("system-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), MaxPods)*2*2/5)
+	return fmt.Sprintf("system-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), c.EffectiveMaxPods())*2*2/5)
 }
 
 // make system:kube cpu reservation ration 2:3
 func (c *HarvesterConfig) GetKubeReserved() string {
-	return fmt.Sprintf("kube-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), MaxPods)*2*3/5)
+	return fmt.Sprintf("kube-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), c.EffectiveMaxPods())*2*3/5)
+}
+
+// EffectiveMaxPods returns the configured kubelet max-pods per node, falling back
+// to the upstream default (200) when the option is omitted.
+func (c *HarvesterConfig) EffectiveMaxPods() int {
+	if c.MaxPods <= 0 {
+		return MaxPods
+	}
+	return c.MaxPods
+}
+
+// EffectiveNodeCIDRMaskSize returns the configured IPv4 per-node pod CIDR prefix
+// length, falling back to the upstream default (/24) when the option is omitted.
+func (c *HarvesterConfig) EffectiveNodeCIDRMaskSize() int {
+	if c.NodeCIDRMaskSize <= 0 {
+		return DefaultNodeCIDRMaskSize
+	}
+	return c.NodeCIDRMaskSize
+}
+
+// ValidateClusterNetworking validates the experimental per-node pod CIDR prefix
+// (node_cidr_mask_size) and kubelet max_pods against the cluster pod CIDR pool.
+// Omitted values (0) map to the upstream defaults and are always accepted.
+//
+// The capacity check uses a CONSERVATIVE address reservation and is a validation
+// policy for this prototype, not a benchmarked or supported pod density.
+func (c *HarvesterConfig) ValidateClusterNetworking() error {
+	if c.MaxPods != 0 {
+		if c.MaxPods < 0 {
+			return fmt.Errorf("max_pods must be a positive integer, got %d", c.MaxPods)
+		}
+		if c.MaxPods > MaxPodsCeiling {
+			return fmt.Errorf("max_pods %d exceeds the prototype ceiling of %d (an experimental limit, not a supported pod density)", c.MaxPods, MaxPodsCeiling)
+		}
+	}
+
+	if c.NodeCIDRMaskSize != 0 {
+		if c.NodeCIDRMaskSize < MinNodeCIDRMaskSize || c.NodeCIDRMaskSize > MaxNodeCIDRMaskSize {
+			return fmt.Errorf("node_cidr_mask_size %d is outside the supported range /%d../%d", c.NodeCIDRMaskSize, MinNodeCIDRMaskSize, MaxNodeCIDRMaskSize)
+		}
+	}
+
+	podCIDR := c.ClusterPodCIDR
+	if strings.TrimSpace(podCIDR) == "" {
+		podCIDR = defaultClusterPodCIDR
+	}
+	clusterPrefix, ok := clusterPodPrefix(podCIDR)
+	if !ok {
+		// Malformed cluster pod CIDR is reported by the existing CIDR validation;
+		// skip the capacity maths here rather than double-reporting.
+		return nil
+	}
+
+	mask := c.EffectiveNodeCIDRMaskSize()
+	pods := c.EffectiveMaxPods()
+
+	if mask < clusterPrefix {
+		return fmt.Errorf("per-node prefix /%d is shorter than the cluster pod CIDR /%d; the per-node prefix must be >= the cluster prefix", mask, clusterPrefix)
+	}
+
+	capacity := (1 << (32 - mask)) - podCIDRAddressReserve
+	if pods > capacity {
+		return fmt.Errorf("%d pods per node exceeds the conservative capacity of a /%d node subnet (%d addresses); choose a larger per-node prefix (e.g. /%d) or reduce max_pods", pods, mask, capacity, smallestRecommendedMask(pods))
+	}
+
+	return nil
+}
+
+// clusterPodPrefix returns the prefix length of an IPv4 CIDR, or ok=false when it
+// cannot be parsed.
+func clusterPodPrefix(cidr string) (int, bool) {
+	_, ipnet, err := net.ParseCIDR(strings.TrimSpace(cidr))
+	if err != nil {
+		return 0, false
+	}
+	ones, _ := ipnet.Mask.Size()
+	return ones, true
+}
+
+// smallestRecommendedMask returns the largest (most specific) supported per-node
+// prefix whose conservative capacity can still hold pods, so the suggestion does
+// not over-allocate address space.
+func smallestRecommendedMask(pods int) int {
+	for mask := MaxNodeCIDRMaskSize; mask >= MinNodeCIDRMaskSize; mask-- {
+		if (1<<(32-mask))-podCIDRAddressReserve >= pods {
+			return mask
+		}
+	}
+	return MinNodeCIDRMaskSize
 }
 
 func (c HarvesterConfig) ShouldCreateDataPartitionOnOsDisk() bool {

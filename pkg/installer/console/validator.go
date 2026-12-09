@@ -410,6 +410,14 @@ func (v ConfigValidator) Validate(cfg *config.HarvesterConfig) error {
 		}
 	}
 
+	if cfg.Install.Mode == config.ModeCreate || cfg.Install.Mode == config.ModeJoin {
+		// Experimental per-node pod CIDR prefix + max-pods. Omitted values are
+		// accepted (defaults); invalid or capacity-exceeding values are rejected.
+		if err := cfg.ValidateClusterNetworking(); err != nil {
+			return err
+		}
+	}
+
 	if _, err := cfg.GetKubeletArgs(); err != nil {
 		return err
 	}
