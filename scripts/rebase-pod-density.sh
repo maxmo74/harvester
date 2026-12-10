@@ -32,10 +32,11 @@ for d in "${TOOLING[@]}"; do [ -d "$d" ] && cp -a "$d" "$TMP/"; done
 
 git checkout -b "$BRANCH" "$TAG"
 
-AM_ARGS=(); for p in "${PATCHES[@]}"; do AM_ARGS+=( "$TMP/$(basename "$p")" ); done
+AM_ARGS=(); for p in "${PATCHES[@]}"; do AM_ARGS+=( "$TMP/patches/$(basename "$p")" ); done
 if ! git am "${AM_ARGS[@]}"; then
   cat <<'EOF'
-!! `git am` conflicted. Reconcile these files (most-likely to move first):
+!! git am failed. If it is a real conflict (not a missing file), reconcile
+   these files (most-likely to move first):
    1. pkg/installer/config/config.go            (Install struct, GetKubeletArgs, networking validation)
    2. pkg/installer/console/install_panels.go   (mgmt/create panels, automatic-install goroutine)
    3. pkg/installer/console/validator.go         (validateInstallConfig)
