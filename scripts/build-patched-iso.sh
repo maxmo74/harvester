@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Build a patched Harvester ISO from the currently checked-out lab branch.
+#
+#   scripts/build-patched-iso.sh              # build from current branch
+#   scripts/build-patched-iso.sh v1.9.2       # rebase patch onto v1.9.2 first, then build
+#
+# MUST be run in the Harvester build environment (openSUSE build VM). Read
+# docs/lab-pod-density.md section 3 for the host prerequisites (cpu=host,
+# docker data-root, CI=1, OCI chart fix, scripts/lib/http fix, component
+# images). Those host/source workarounds are intentionally NOT in this script.
+set -euo pipefail
+
+TAG="${1:-}"
+if [ -n "$TAG" ]; then
+  "$(dirname "$0")/rebase-pod-density.sh" "$TAG"
+fi
+
+# Build-time environment (safe defaults; override as needed).
+export CI="${CI:-1}"                              # drops -it from docker run
+export USE_LOCAL_IMAGES="${USE_LOCAL_IMAGES:-}"   # set to a pre-staged image tag, or unset to build images
+export DEBUG="${DEBUG:-1}"
+
+echo ">> branch: $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
+echo ">> exporting version env (build container has no .git)..."
+./scripts/build-installer-env >/dev/null 2>&1 || true
+
+echo ">> building installer + ISO (this is long: ~60-75 min)..."
+make build-iso
+
+echo
+echo ">> done. ISO artifacts:"
+ls -lah dist/artifacts/*.iso 2>/dev/null || echo "   (no ISO found under dist/artifacts/)"
+echo
+echo ">> Reminder: make the ISO boot unattended by injecting extra_iso_cmdline"
+echo "   into /boot/grub2/harvester.cfg and rebuilding with xorriso -boot_image any replay."
+echo "   See docs/lab-pod-density.md section 4."

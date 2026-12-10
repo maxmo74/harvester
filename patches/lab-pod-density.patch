@@ -1,0 +1,518 @@
+From f829a7f8190d1aeaad55c9aad0793cd519d699ec Mon Sep 17 00:00:00 2001
+From: lab <lab@local>
+Date: Wed, 9 Dec 2026 21:59:22 +0000
+Subject: [PATCH] installer: configurable per-node pod CIDR prefix and max-pods
+ (experimental)
+
+Adds install.node_cidr_mask_size (IPv4 per-node pod CIDR prefix, /21../24)
+and install.max_pods (kubelet max-pods, default 200, prototype ceiling 1000)
+to the interactive ISO wizard and unattended YAML config.
+
+- config.go: presence-aware fields (0=unset->default), EffectiveMaxPods /
+  EffectiveNodeCIDRMaskSize getters, ValidateClusterNetworking capacity+range
+  validation; wires effective maxPods into GetKubeletArgs/GetSystemReserved/
+  GetKubeReserved.
+- rke2-90-harvester-server.yaml: emits kube-controller-manager-arg
+  node-cidr-mask-size-ipv4 only when set (default installs unchanged).
+- install_panels.go/constant.go: two wizard inputs + validators + navigation.
+- validator.go: ValidateClusterNetworking on create/join.
+- pod_density_test.go: unit tests for getters + validation table.
+
+Option A join model: values are per-node install config; a join node must carry
+matching values (cluster-wide authoritative fetch is a documented follow-up).
+EXPERIMENTAL: not a supported/benchmarked pod density. Not compiled/tested yet.
+---
+ pkg/installer/config/config.go                | 118 ++++++++++++++-
+ pkg/installer/config/pod_density_test.go      |  85 +++++++++++
+ .../templates/rke2-90-harvester-server.yaml   |   4 +
+ pkg/installer/console/constant.go             |   6 +-
+ pkg/installer/console/install_panels.go       | 134 ++++++++++++++++++
+ pkg/installer/console/validator.go            |   8 ++
+ 6 files changed, 350 insertions(+), 5 deletions(-)
+ create mode 100644 pkg/installer/config/pod_density_test.go
+
+diff --git a/pkg/installer/config/config.go b/pkg/installer/config/config.go
+index c3a7a8f0..3bafec1b 100644
+--- a/pkg/installer/config/config.go
++++ b/pkg/installer/config/config.go
+@@ -36,7 +36,22 @@ const (
+ 	SingleDiskMinSizeGiB   uint64 = 250
+ 	MultipleDiskMinSizeGiB uint64 = 180
+ 	HardMinDataDiskSizeGiB uint64 = 50
+-	MaxPods                       = 200
++	MaxPods                       = 200 // default kubelet max-pods per node
++
++	// Experimental (private prototype): configurable per-node pod CIDR prefix and
++	// kubelet max-pods. The defaults below preserve upstream behaviour whenever the
++	// new options are omitted.
++	DefaultNodeCIDRMaskSize = 24
++	MinNodeCIDRMaskSize     = 21
++	MaxNodeCIDRMaskSize     = 24
++	// MaxPodsCeiling is a PROTOTYPE ceiling, not a supported or benchmarked density.
++	MaxPodsCeiling = 1000
++	// podCIDRAddressReserve is a conservative per-node address reservation used only
++	// for capacity validation (host-local/Flannel reserve network, broadcast, gateway
++	// and slack). Proposed policy, not an upstream requirement.
++	podCIDRAddressReserve = 16
++	// defaultClusterPodCIDR mirrors the value rendered when cluster_pod_cidr is unset.
++	defaultClusterPodCIDR = "10.52.0.0/16"
+ )
+ 
+ // refer: https://github.com/harvester/harvester/blob/master/pkg/settings/settings.go
+@@ -166,6 +181,12 @@ type Install struct {
+ 	ClusterDNS         string `json:"clusterDns,omitempty"`
+ 	ClusterPodCIDR     string `json:"clusterPodCidr,omitempty"`
+ 	ClusterServiceCIDR string `json:"clusterServiceCidr,omitempty"`
++	// NodeCIDRMaskSize is the IPv4 per-node pod CIDR prefix length (e.g. 22 for /22).
++	// 0 means unset and preserves the upstream default (/24). Accepted: 21..24.
++	NodeCIDRMaskSize int `json:"nodeCidrMaskSize,omitempty"`
++	// MaxPods is the kubelet max-pods per node. 0 means unset and preserves the
++	// upstream default (200).
++	MaxPods int `json:"maxPods,omitempty"`
+ 
+ 	ForceEFI      bool     `json:"forceEfi,omitempty"`
+ 	Device        string   `json:"device,omitempty"`
+@@ -390,7 +411,7 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
+ 	}
+ 
+ 	var args = []string{
+-		fmt.Sprintf("max-pods=%d", MaxPods),
++		fmt.Sprintf("max-pods=%d", c.EffectiveMaxPods()),
+ 	}
+ 
+ 	if len(labelStrs) > 0 {
+@@ -408,12 +429,101 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
+ 
+ // make system:kube cpu reservation ration 2:3
+ func (c *HarvesterConfig) GetSystemReserved() string {
+-	return fmt.Sprintf("system-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), MaxPods)*2*2/5)
++	return fmt.Sprintf("system-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), c.EffectiveMaxPods())*2*2/5)
+ }
+ 
+ // make system:kube cpu reservation ration 2:3
+ func (c *HarvesterConfig) GetKubeReserved() string {
+-	return fmt.Sprintf("kube-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), MaxPods)*2*3/5)
++	return fmt.Sprintf("kube-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), c.EffectiveMaxPods())*2*3/5)
++}
++
++// EffectiveMaxPods returns the configured kubelet max-pods per node, falling back
++// to the upstream default (200) when the option is omitted.
++func (c *HarvesterConfig) EffectiveMaxPods() int {
++	if c.MaxPods <= 0 {
++		return MaxPods
++	}
++	return c.MaxPods
++}
++
++// EffectiveNodeCIDRMaskSize returns the configured IPv4 per-node pod CIDR prefix
++// length, falling back to the upstream default (/24) when the option is omitted.
++func (c *HarvesterConfig) EffectiveNodeCIDRMaskSize() int {
++	if c.NodeCIDRMaskSize <= 0 {
++		return DefaultNodeCIDRMaskSize
++	}
++	return c.NodeCIDRMaskSize
++}
++
++// ValidateClusterNetworking validates the experimental per-node pod CIDR prefix
++// (node_cidr_mask_size) and kubelet max_pods against the cluster pod CIDR pool.
++// Omitted values (0) map to the upstream defaults and are always accepted.
++//
++// The capacity check uses a CONSERVATIVE address reservation and is a validation
++// policy for this prototype, not a benchmarked or supported pod density.
++func (c *HarvesterConfig) ValidateClusterNetworking() error {
++	if c.MaxPods != 0 {
++		if c.MaxPods < 0 {
++			return fmt.Errorf("max_pods must be a positive integer, got %d", c.MaxPods)
++		}
++		if c.MaxPods > MaxPodsCeiling {
++			return fmt.Errorf("max_pods %d exceeds the prototype ceiling of %d (an experimental limit, not a supported pod density)", c.MaxPods, MaxPodsCeiling)
++		}
++	}
++
++	if c.NodeCIDRMaskSize != 0 {
++		if c.NodeCIDRMaskSize < MinNodeCIDRMaskSize || c.NodeCIDRMaskSize > MaxNodeCIDRMaskSize {
++			return fmt.Errorf("node_cidr_mask_size %d is outside the supported range /%d../%d", c.NodeCIDRMaskSize, MinNodeCIDRMaskSize, MaxNodeCIDRMaskSize)
++		}
++	}
++
++	podCIDR := c.ClusterPodCIDR
++	if strings.TrimSpace(podCIDR) == "" {
++		podCIDR = defaultClusterPodCIDR
++	}
++	clusterPrefix, ok := clusterPodPrefix(podCIDR)
++	if !ok {
++		// Malformed cluster pod CIDR is reported by the existing CIDR validation;
++		// skip the capacity maths here rather than double-reporting.
++		return nil
++	}
++
++	mask := c.EffectiveNodeCIDRMaskSize()
++	pods := c.EffectiveMaxPods()
++
++	if mask < clusterPrefix {
++		return fmt.Errorf("per-node prefix /%d is shorter than the cluster pod CIDR /%d; the per-node prefix must be >= the cluster prefix", mask, clusterPrefix)
++	}
++
++	capacity := (1 << (32 - mask)) - podCIDRAddressReserve
++	if pods > capacity {
++		return fmt.Errorf("%d pods per node exceeds the conservative capacity of a /%d node subnet (%d addresses); choose a larger per-node prefix (e.g. /%d) or reduce max_pods", pods, mask, capacity, smallestRecommendedMask(pods))
++	}
++
++	return nil
++}
++
++// clusterPodPrefix returns the prefix length of an IPv4 CIDR, or ok=false when it
++// cannot be parsed.
++func clusterPodPrefix(cidr string) (int, bool) {
++	_, ipnet, err := net.ParseCIDR(strings.TrimSpace(cidr))
++	if err != nil {
++		return 0, false
++	}
++	ones, _ := ipnet.Mask.Size()
++	return ones, true
++}
++
++// smallestRecommendedMask returns the largest (most specific) supported per-node
++// prefix whose conservative capacity can still hold pods, so the suggestion does
++// not over-allocate address space.
++func smallestRecommendedMask(pods int) int {
++	for mask := MaxNodeCIDRMaskSize; mask >= MinNodeCIDRMaskSize; mask-- {
++		if (1<<(32-mask))-podCIDRAddressReserve >= pods {
++			return mask
++		}
++	}
++	return MinNodeCIDRMaskSize
+ }
+ 
+ func (c HarvesterConfig) ShouldCreateDataPartitionOnOsDisk() bool {
+diff --git a/pkg/installer/config/pod_density_test.go b/pkg/installer/config/pod_density_test.go
+new file mode 100644
+index 00000000..2fbd3fc1
+--- /dev/null
++++ b/pkg/installer/config/pod_density_test.go
+@@ -0,0 +1,85 @@
++package config
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestEffectiveMaxPodsAndNodeCIDRMaskSize(t *testing.T) {
++	c := NewHarvesterConfig()
++	// omitted -> upstream defaults
++	assert.Equal(t, MaxPods, c.EffectiveMaxPods())
++	assert.Equal(t, DefaultNodeCIDRMaskSize, c.EffectiveNodeCIDRMaskSize())
++
++	c.MaxPods = 500
++	c.NodeCIDRMaskSize = 22
++	assert.Equal(t, 500, c.EffectiveMaxPods())
++	assert.Equal(t, 22, c.EffectiveNodeCIDRMaskSize())
++}
++
++func TestGetKubeletArgsUsesEffectiveMaxPods(t *testing.T) {
++	c := NewHarvesterConfig()
++	args, err := c.GetKubeletArgs()
++	require.NoError(t, err)
++	assert.Contains(t, args, "max-pods=200") // default preserved
++
++	c.MaxPods = 500
++	args, err = c.GetKubeletArgs()
++	require.NoError(t, err)
++	assert.Contains(t, args, "max-pods=500")
++	assert.NotContains(t, args, "max-pods=200")
++}
++
++func TestValidateClusterNetworking(t *testing.T) {
++	tests := []struct {
++		name    string
++		podCIDR string
++		mask    int
++		pods    int
++		wantErr bool
++	}{
++		{"defaults omitted", "", 0, 0, false},
++		{"/24+200", "10.52.0.0/16", 24, 200, false},
++		{"/24+240", "10.52.0.0/16", 24, 240, false},
++		{"/24+500 reject", "10.52.0.0/16", 24, 500, true},
++		{"/23+400", "10.52.0.0/16", 23, 400, false},
++		{"/23+600 reject", "10.52.0.0/16", 23, 600, true},
++		{"/22+500", "10.52.0.0/16", 22, 500, false},
++		{"/22+600", "10.52.0.0/16", 22, 600, false},
++		{"/21+1000", "10.52.0.0/16", 21, 1000, false},
++		{"negative pods reject", "10.52.0.0/16", 22, -1, true},
++		{"ceiling reject", "10.52.0.0/16", 21, MaxPodsCeiling + 1, true},
++		{"mask too small reject", "10.52.0.0/16", 20, 500, true},
++		{"mask too large reject", "10.52.0.0/16", 25, 500, true},
++		{"non-/16 pool /20 mask /22 ok", "10.52.0.0/20", 22, 500, false},
++		{"mask shorter than pool reject", "10.52.0.0/22", 21, 500, true},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			c := NewHarvesterConfig()
++			c.ClusterPodCIDR = tc.podCIDR
++			c.NodeCIDRMaskSize = tc.mask
++			c.MaxPods = tc.pods
++
++			err := c.ValidateClusterNetworking()
++			if tc.wantErr {
++				assert.Error(t, err, "expected error for %s", tc.name)
++			} else {
++				assert.NoError(t, err, "expected no error for %s", tc.name)
++			}
++		})
++	}
++}
++
++func TestSmallestRecommendedMask(t *testing.T) {
++	// conservative capacity: /24=240, /23=496, /22=1008, /21=2032
++	assert.Equal(t, 24, smallestRecommendedMask(200))
++	assert.Equal(t, 23, smallestRecommendedMask(496))  // fits /23 exactly
++	assert.Equal(t, 22, smallestRecommendedMask(500))  // 500 > 496 -> /22
++	assert.Equal(t, 22, smallestRecommendedMask(600))
++	assert.Equal(t, 22, smallestRecommendedMask(1000)) // /22 (1008) already fits 1000
++	assert.Equal(t, 21, smallestRecommendedMask(1500)) // >1008 -> /21
++}
+diff --git a/pkg/installer/config/templates/rke2-90-harvester-server.yaml b/pkg/installer/config/templates/rke2-90-harvester-server.yaml
+index 2fe99442..395bac54 100644
+--- a/pkg/installer/config/templates/rke2-90-harvester-server.yaml
++++ b/pkg/installer/config/templates/rke2-90-harvester-server.yaml
+@@ -2,6 +2,10 @@ cni: multus,canal
+ cluster-cidr: {{ or .ClusterPodCIDR "10.52.0.0/16" }}
+ service-cidr: {{ or .ClusterServiceCIDR "10.53.0.0/16" }}
+ cluster-dns: {{ or .ClusterDNS "10.53.0.10" }}
++{{- if .NodeCIDRMaskSize }}
++kube-controller-manager-arg:
++  - "node-cidr-mask-size-ipv4={{ .EffectiveNodeCIDRMaskSize }}"
++{{- end }}
+ tls-san:
+   - {{ .Vip }}
+ {{if .SANS -}}
+diff --git a/pkg/installer/console/constant.go b/pkg/installer/console/constant.go
+index 48755f4c..27aa1004 100644
+--- a/pkg/installer/console/constant.go
++++ b/pkg/installer/console/constant.go
+@@ -83,13 +83,17 @@ const (
+ 	clusterPodCIDRLabel          = "Pod CIDR"
+ 	clusterServiceCIDRLabel      = "Service CIDR"
+ 	clusterDNSLabel              = "Cluster DNS IP"
++	clusterNodeCIDRMaskLabel     = "Per-node Pod CIDR prefix (/24,/23,/22,/21)"
++	clusterMaxPodsLabel          = "Max pods per node"
+ 	clusterPodCIDRPanel          = "podCIDRPanel"
+ 	clusterServiceCIDRPanel      = "serviceCIDRPanel"
+ 	clusterDNSPanel              = "clusterDNSPanel"
++	clusterNodeCIDRMaskPanel     = "nodeCIDRMaskPanel"
++	clusterMaxPodsPanel          = "maxPodsPanel"
+ 	clusterNetworkNotePanel      = "clusterNetworkNotePanel"
+ 	clusterNetworkDNSNotePanel   = "clusterNetworkDNSNotePanel"
+ 	clusterNetworkValidatorPanel = "clusterNetworkValidatorPanel"
+-	clusterNetworkNote           = "Note: Leave blank to use the default pod CIDR 10.52.0.0/16, service CIDR 10.53.0.0/16 and cluster DNS 10.53.0.10. If the service CIDR is changed, the DNS IP must be updated to be within the service CIDR."
++	clusterNetworkNote           = "Note: Leave blank to use the default pod CIDR 10.52.0.0/16, service CIDR 10.53.0.0/16 and cluster DNS 10.53.0.10. If the service CIDR is changed, the DNS IP must be updated to be within the service CIDR. The per-node Pod CIDR prefix (default /24) and max pods per node (default 200) control pod density: a /22 is recommended for 500-600 pods."
+ 
+ 	clusterTokenCreateNote = "Note: The token is used for adding nodes to the cluster"
+ 	clusterTokenJoinNote   = "Note: Input the token of the existing cluster"
+diff --git a/pkg/installer/console/install_panels.go b/pkg/installer/console/install_panels.go
+index 4021441c..0e6ce459 100644
+--- a/pkg/installer/console/install_panels.go
++++ b/pkg/installer/console/install_panels.go
+@@ -1979,6 +1979,8 @@ func showClusterNetworkPage(c *Console) error {
+ 		c,
+ 		clusterServiceCIDRPanel,
+ 		clusterDNSPanel,
++		clusterNodeCIDRMaskPanel,
++		clusterMaxPodsPanel,
+ 		clusterNetworkNotePanel,
+ 		clusterNetworkValidatorPanel,
+ 		clusterPodCIDRPanel)
+@@ -1991,6 +1993,8 @@ func addClusterNetworkPanel(c *Console) error {
+ 			clusterPodCIDRPanel,
+ 			clusterServiceCIDRPanel,
+ 			clusterDNSPanel,
++			clusterNodeCIDRMaskPanel,
++			clusterMaxPodsPanel,
+ 			clusterNetworkNotePanel,
+ 			clusterNetworkValidatorPanel)
+ 	}
+@@ -2069,6 +2073,40 @@ func addClusterNetworkPanel(c *Console) error {
+ 		return nil
+ 	}
+ 
++	// set up the per-node pod CIDR prefix input panel
++	nodeCIDRMaskInput, err := widgets.NewInput(
++		c.Gui,
++		clusterNodeCIDRMaskPanel,
++		clusterNodeCIDRMaskLabel,
++		false)
++	if err != nil {
++		return err
++	}
++	nodeCIDRMaskInput.PreShow = func() error {
++		c.Cursor = true
++		if c.config.NodeCIDRMaskSize != 0 {
++			nodeCIDRMaskInput.Value = strconv.Itoa(c.config.NodeCIDRMaskSize)
++		}
++		return nil
++	}
++
++	// set up the max pods per node input panel
++	maxPodsInput, err := widgets.NewInput(
++		c.Gui,
++		clusterMaxPodsPanel,
++		clusterMaxPodsLabel,
++		false)
++	if err != nil {
++		return err
++	}
++	maxPodsInput.PreShow = func() error {
++		c.Cursor = true
++		if c.config.MaxPods != 0 {
++			maxPodsInput.Value = strconv.Itoa(c.config.MaxPods)
++		}
++		return nil
++	}
++
+ 	// define inputs validators
+ 	validateCIDR := func(cidr string) error {
+ 		cidr = strings.TrimSpace(cidr)
+@@ -2109,6 +2147,36 @@ func addClusterNetworkPanel(c *Console) error {
+ 		return nil
+ 	}
+ 
++	validateNodeCIDRMask := func(s string) error {
++		s = strings.TrimSpace(s)
++		if s == "" {
++			return nil
++		}
++		n, err := strconv.Atoi(s)
++		if err != nil {
++			return fmt.Errorf("must be a number (e.g. 22 for /22)")
++		}
++		if n < config.MinNodeCIDRMaskSize || n > config.MaxNodeCIDRMaskSize {
++			return fmt.Errorf("must be one of /24, /23, /22, /21")
++		}
++		return nil
++	}
++
++	validateMaxPods := func(s string) error {
++		s = strings.TrimSpace(s)
++		if s == "" {
++			return nil
++		}
++		n, err := strconv.Atoi(s)
++		if err != nil || n <= 0 {
++			return fmt.Errorf("must be a positive integer")
++		}
++		if n > config.MaxPodsCeiling {
++			return fmt.Errorf("must not exceed %d (prototype ceiling)", config.MaxPodsCeiling)
++		}
++		return nil
++	}
++
+ 	// define input confirm actions
+ 	podCIDRConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
+ 		podCIDR, err := podCIDRInput.GetData()
+@@ -2166,6 +2234,50 @@ func addClusterNetworkPanel(c *Console) error {
+ 		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
+ 			return err
+ 		}
++		return showNext(c, clusterNodeCIDRMaskPanel)
++	}
++
++	nodeCIDRMaskConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
++		raw, err := nodeCIDRMaskInput.GetData()
++		if err != nil {
++			return err
++		}
++		if err = validateNodeCIDRMask(raw); err != nil {
++			return c.setContentByName(clusterNetworkValidatorPanel, fmt.Sprintf("Invalid per-node prefix: %s", err))
++		}
++		if strings.TrimSpace(raw) == "" {
++			c.config.NodeCIDRMaskSize = 0
++		} else {
++			n, _ := strconv.Atoi(strings.TrimSpace(raw))
++			c.config.NodeCIDRMaskSize = n
++		}
++		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
++			return err
++		}
++		return showNext(c, clusterMaxPodsPanel)
++	}
++
++	maxPodsConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
++		raw, err := maxPodsInput.GetData()
++		if err != nil {
++			return err
++		}
++		if err = validateMaxPods(raw); err != nil {
++			return c.setContentByName(clusterNetworkValidatorPanel, fmt.Sprintf("Invalid max pods: %s", err))
++		}
++		if strings.TrimSpace(raw) == "" {
++			c.config.MaxPods = 0
++		} else {
++			n, _ := strconv.Atoi(strings.TrimSpace(raw))
++			c.config.MaxPods = n
++		}
++		// cross-field capacity + consistency validation against the pod CIDR pool
++		if err = c.config.ValidateClusterNetworking(); err != nil {
++			return c.setContentByName(clusterNetworkValidatorPanel, err.Error())
++		}
++		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
++			return err
++		}
+ 		return nextPage()
+ 	}
+ 
+@@ -2201,6 +2313,28 @@ func addClusterNetworkPanel(c *Console) error {
+ 	setLocation(dnsInput, 3)
+ 	c.AddElement(clusterDNSPanel, dnsInput)
+ 
++	nodeCIDRMaskInput.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
++		gocui.KeyEsc: prevPage,
++		gocui.KeyArrowUp: func(_ *gocui.Gui, _ *gocui.View) error {
++			return showNext(c, clusterDNSPanel)
++		},
++		gocui.KeyArrowDown: nodeCIDRMaskConfirm,
++		gocui.KeyEnter:     nodeCIDRMaskConfirm,
++	}
++	setLocation(nodeCIDRMaskInput, 3)
++	c.AddElement(clusterNodeCIDRMaskPanel, nodeCIDRMaskInput)
++
++	maxPodsInput.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
++		gocui.KeyEsc: prevPage,
++		gocui.KeyArrowUp: func(_ *gocui.Gui, _ *gocui.View) error {
++			return showNext(c, clusterNodeCIDRMaskPanel)
++		},
++		gocui.KeyArrowDown: maxPodsConfirm,
++		gocui.KeyEnter:     maxPodsConfirm,
++	}
++	setLocation(maxPodsInput, 3)
++	c.AddElement(clusterMaxPodsPanel, maxPodsInput)
++
+ 	// set up notes panels
+ 	notePanel := widgets.NewPanel(c.Gui, clusterNetworkNotePanel)
+ 	notePanel.Focus = false
+diff --git a/pkg/installer/console/validator.go b/pkg/installer/console/validator.go
+index ec64c540..44f010ef 100644
+--- a/pkg/installer/console/validator.go
++++ b/pkg/installer/console/validator.go
+@@ -410,6 +410,14 @@ func (v ConfigValidator) Validate(cfg *config.HarvesterConfig) error {
+ 		}
+ 	}
+ 
++	if cfg.Install.Mode == config.ModeCreate || cfg.Install.Mode == config.ModeJoin {
++		// Experimental per-node pod CIDR prefix + max-pods. Omitted values are
++		// accepted (defaults); invalid or capacity-exceeding values are rejected.
++		if err := cfg.ValidateClusterNetworking(); err != nil {
++			return err
++		}
++	}
++
+ 	if _, err := cfg.GetKubeletArgs(); err != nil {
+ 		return err
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+
