@@ -1,0 +1,50 @@
+From bf5e63d15df6471e7fac9a38bc9bc454ee19d46b Mon Sep 17 00:00:00 2001
+From: lab <lab@maxmo74.local>
+Date: Thu, 10 Dec 2026 08:43:33 +0000
+Subject: [PATCH] lab: distinguishable release versioning via VERSION_SUFFIX
+ (fork branding)
+
+Opt-in: set VERSION_SUFFIX=maxN to brand a patched build of a release
+(v1.9.1 -> v1.9.1-maxN). Base is the nearest release tag so a feature
+commit on top of the tag yields a release-like version instead of
+<sha>-dirty, and it avoids the tagged-build upgrade-matrix requirement.
+Fork-only branding; kept out of the upstreamable feature patch.
+---
+ scripts/version | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/scripts/version b/scripts/version
+index ff368f89..26096b62 100755
+--- a/scripts/version
++++ b/scripts/version
+@@ -97,6 +97,27 @@ if [ "$CHART_VERSION_LEN" -gt "50" ]; then
+     exit 1
+ fi
+ 
++# --- Lab fork: distinguishable release versioning (opt-in) -------------------
++# Set VERSION_SUFFIX (e.g. "max1") to brand a patched build of a release:
++#   v1.9.1 (patched) -> v1.9.1-max1
++# The base is the nearest release tag, so a feature commit on top of the tag
++# still yields a release-like version instead of "<sha>-dirty". Unset => no
++# change from upstream behaviour. This is fork-only branding and is deliberately
++# kept out of the upstreamable feature patch.
++if [ -n "${VERSION_SUFFIX:-}" ]; then
++    if [ -z "$GIT_TAG" ] && git -C "${TOP_DIR}" describe --tags --abbrev=0 >/dev/null 2>&1; then
++        LAB_BASE="$(git -C "${TOP_DIR}" describe --tags --abbrev=0 | sed 's/^prime-//')"
++    else
++        LAB_BASE="$VERSION"
++    fi
++    LAB_BASE="${LAB_BASE}-${VERSION_SUFFIX}"
++    VERSION="${LAB_BASE}${DIRTY}"
++    APP_VERSION="${LAB_BASE}${DIRTY}"
++    CHART_VERSION="$(echo "${LAB_BASE}" | sed -E 's/^v//')${DIRTY}"
++    IMAGE_PUSH_TAG="${LAB_BASE}${DIRTY}"
++fi
++# ----------------------------------------------------------------------------
++
+ if [ -z "${ARCH:-}" ]; then
+     ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+ fi
+-- 
+2.54.0 (Apple Git-157)
+

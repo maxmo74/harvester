@@ -39,12 +39,46 @@ Files touched (6, +350/-5):
 
 ---
 
+## 1b. Release branding (distinguishable version)
+
+Patched builds are branded so they are never confused with an upstream release.
+A patched build of `v1.9.1` becomes **`v1.9.1-max1`** (next one `-max2`, …).
+
+This is done by an opt-in `VERSION_SUFFIX` in `scripts/version` (fork-only
+branding, kept out of the upstreamable feature patch). When set, the version is
+built from the **nearest base tag** + the suffix, so:
+
+- `VERSION` (baked into the binary, shown by `harvester`/UI) → `v1.9.1-max1`
+- ISO filename → `harvester-v1.9.1-max1-amd64.iso`
+- image tags (`IMAGE_PUSH_TAG`) → `v1.9.1-max1`
+- `CHART_VERSION` → `1.9.1-max1`
+
+It deliberately does **not** tag the commit, so the tagged-build
+`upgrade-matrix.yaml` check is skipped. Usage:
+
+```bash
+VERSION_SUFFIX=max1 scripts/build-patched-iso.sh
+```
+
+`scripts/build-patched-iso.sh` defaults `VERSION_SUFFIX=max1`. Bump the counter
+per patched release. Verify after build:
+
+```bash
+VERSION_SUFFIX=max1 bash scripts/version debug | grep '^VERSION='
+# VERSION="v1.9.1-max1"
+```
+
+---
+
 ## 2. Re-applying the patch to a new release (1.9.2, 1.10.0, …)
 
 ```bash
 git fetch --all --tags --force
-scripts/rebase-pod-density.sh v1.9.2      # branches from the tag + git am the patch
+scripts/rebase-pod-density.sh v1.9.2      # branches from the tag + applies feature & branding patches
 ```
+
+The rebase script applies `patches/lab-pod-density.patch` (feature) then
+`patches/lab-release-branding.patch` (the `VERSION_SUFFIX` branding).
 
 The patch is small and installer-scoped, so a release bump is usually a clean
 `git am`. If upstream refactored the touched files, `git am` stops; reconcile

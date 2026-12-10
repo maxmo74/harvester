@@ -9,8 +9,12 @@
 set -euo pipefail
 
 TAG="${1:?usage: rebase-pod-density.sh <upstream-tag, e.g. v1.9.2>}"
-PATCH="${2:-patches/lab-pod-density.patch}"
 BRANCH="lab/pod-density-${TAG}"
+# Patches applied in order: upstreamable feature first, then fork branding.
+PATCHES=(
+  "patches/lab-pod-density.patch"
+  "patches/lab-release-branding.patch"
+)
 
 # Make sure we have the tag locally (fetch from whichever remote has it).
 if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
@@ -19,12 +23,14 @@ if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
 fi
 git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null \
   || { echo "!! tag ${TAG} not found"; exit 1; }
-[ -f "$PATCH" ] || { echo "!! patch not found: $PATCH"; exit 1; }
+for p in "${PATCHES[@]}"; do
+  [ -f "$p" ] || { echo "!! patch not found: $p"; exit 1; }
+done
 
 git checkout -b "$BRANCH" "$TAG"
-if git am "$PATCH"; then
-  echo ">> OK: branch ${BRANCH} ready (patch applied cleanly)."
-  echo ">> next: scripts/build-patched-iso.sh  (from this branch)"
+if git am "${PATCHES[@]}"; then
+  echo ">> OK: branch ${BRANCH} ready (all patches applied cleanly)."
+  echo ">> next: VERSION_SUFFIX=maxN scripts/build-patched-iso.sh  (from this branch)"
   exit 0
 fi
 

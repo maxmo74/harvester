@@ -19,8 +19,12 @@ fi
 export CI="${CI:-1}"                              # drops -it from docker run
 export USE_LOCAL_IMAGES="${USE_LOCAL_IMAGES:-}"   # set to a pre-staged image tag, or unset to build images
 export DEBUG="${DEBUG:-1}"
+# Fork branding: patched release becomes <base-tag>-<VERSION_SUFFIX> (e.g. v1.9.1-max1).
+# Bump the counter per patched release: max1, max2, ...
+export VERSION_SUFFIX="${VERSION_SUFFIX:-max1}"
 
 echo ">> branch: $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
+echo ">> VERSION_SUFFIX=${VERSION_SUFFIX}  (release will be branded <base-tag>-${VERSION_SUFFIX})"
 echo ">> exporting version env (build container has no .git)..."
 ./scripts/build-installer-env >/dev/null 2>&1 || true
 
