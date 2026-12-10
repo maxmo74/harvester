@@ -42,11 +42,25 @@ Files touched (6, +350/-5):
 ## 1b. Release branding (distinguishable version)
 
 Patched builds are branded so they are never confused with an upstream release.
-A patched build of `v1.9.1` becomes **`v1.9.1-max1`** (next one `-max2`, …).
+A patched build of `v1.9.1` is **`v1.9.1-max1`**.
 
-This is done by an opt-in `VERSION_SUFFIX` in `scripts/version` (fork-only
-branding, kept out of the upstreamable feature patch). When set, the version is
-built from the **nearest base tag** + the suffix, so:
+The `-maxN` suffix is the **patch's own revision**, NOT a per-build choice and
+NOT tied to the base version:
+
+- The same patch applied to different bases keeps the **same** revision:
+  `v1.9.1-max1` and `v1.8.3-max1` are the *same* patch on different bases.
+- The revision is bumped **only when the patch content changes** (a new feature
+  or a bug fix in the max release): `max1` → `max2`, etc. If nothing changed,
+  the number stays.
+
+**Single source of truth:** `patches/lab-pod-density.version` (currently
+`max1`). `scripts/build-patched-iso.sh` reads it automatically; you do **not**
+pass a suffix per build. To release a new patch revision, edit that file
+(`max1`→`max2`) in the same commit that changes `patches/lab-pod-density.patch`.
+
+Mechanism: an opt-in `VERSION_SUFFIX` in `scripts/version` (fork-only branding,
+kept out of the upstreamable feature patch). When set, the version is built from
+the **nearest base tag** + the revision, so:
 
 - `VERSION` (baked into the binary, shown by `harvester`/UI) → `v1.9.1-max1`
 - ISO filename → `harvester-v1.9.1-max1-amd64.iso`
@@ -54,17 +68,18 @@ built from the **nearest base tag** + the suffix, so:
 - `CHART_VERSION` → `1.9.1-max1`
 
 It deliberately does **not** tag the commit, so the tagged-build
-`upgrade-matrix.yaml` check is skipped. Usage:
+`upgrade-matrix.yaml` check is skipped.
 
 ```bash
-VERSION_SUFFIX=max1 scripts/build-patched-iso.sh
+scripts/build-patched-iso.sh          # revision auto-read from patches/lab-pod-density.version
+# override (rarely needed):
+VERSION_SUFFIX=max2 scripts/build-patched-iso.sh
 ```
 
-`scripts/build-patched-iso.sh` defaults `VERSION_SUFFIX=max1`. Bump the counter
-per patched release. Verify after build:
+Verify what a build will be branded as:
 
 ```bash
-VERSION_SUFFIX=max1 bash scripts/version debug | grep '^VERSION='
+VERSION_SUFFIX="$(cat patches/lab-pod-density.version)" bash scripts/version debug | grep '^VERSION='
 # VERSION="v1.9.1-max1"
 ```
 

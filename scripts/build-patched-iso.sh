@@ -19,8 +19,14 @@ fi
 export CI="${CI:-1}"                              # drops -it from docker run
 export USE_LOCAL_IMAGES="${USE_LOCAL_IMAGES:-}"   # set to a pre-staged image tag, or unset to build images
 export DEBUG="${DEBUG:-1}"
-# Fork branding: patched release becomes <base-tag>-<VERSION_SUFFIX> (e.g. v1.9.1-max1).
-# Bump the counter per patched release: max1, max2, ...
+# Fork branding: the patched release is branded <base-tag>-<revision>, e.g.
+# v1.9.1-max1. The revision is the PATCH's own version (single source of truth:
+# patches/lab-pod-density.version), NOT chosen per build and NOT tied to the base.
+# Re-applying the same patch to a different base keeps the same revision; bump
+# the file (max1 -> max2) only when the patch content changes (new feature/bugfix).
+if [ -z "${VERSION_SUFFIX:-}" ]; then
+  VERSION_SUFFIX="$(cat patches/lab-pod-density.version 2>/dev/null | tr -d '[:space:]')"
+fi
 export VERSION_SUFFIX="${VERSION_SUFFIX:-max1}"
 
 echo ">> branch: $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
