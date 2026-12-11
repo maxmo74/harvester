@@ -143,10 +143,11 @@ the offline / privileged-container build host):
   `harvester-webhook`, `harvester-upgrade`, `harvester-cluster-repo` and
   retag to the build tag, then `USE_LOCAL_IMAGES=<tag>`.
 
-> The two **source-level** build fixes (prepare-addons-charts, scripts/lib/http)
-> are host/offline workarounds, kept out of the feature patch so the feature
-> stays clean and upstreamable. Track them as a separate `build-env` patch if
-> you want them automated.
+> The two **source-level** build fixes (`scripts/prepare-addons-charts`,
+> `scripts/lib/http`) are host/offline workarounds, kept out of the feature
+> patch so the feature stays clean and upstreamable. They are captured in
+> **`patches/build-env.patch`** and `scripts/build-patched-iso.sh` applies it
+> automatically (idempotently). You do not edit those files by hand.
 
 ---
 

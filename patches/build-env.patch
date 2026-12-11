@@ -1,0 +1,43 @@
+diff --git a/scripts/lib/http b/scripts/lib/http
+index 5f422765..2e5aaea4 100644
+--- a/scripts/lib/http
++++ b/scripts/lib/http
+@@ -6,5 +6,11 @@ get_url()
+   local save_to=$2
+ 
+   echo "Download ${from} to ${save_to}..."
+-  curl -fL --no-progress-meter $from -o $save_to
++  # NOTE (lab build-env fix): curl -o directly into the bundle dir fails with
++  # EACCES inside the --privileged iso-builder container on this host, while a
++  # shell mv/cp into the same path succeeds. Download to a temp file then mv.
++  local tmp
++  tmp="$(mktemp)"
++  curl -fL --no-progress-meter "$from" -o "$tmp"
++  mv -f "$tmp" "$save_to"
+ }
+diff --git a/scripts/prepare-addons-charts b/scripts/prepare-addons-charts
+index 83a0f862..fbb327f7 100755
+--- a/scripts/prepare-addons-charts
++++ b/scripts/prepare-addons-charts
+@@ -24,8 +24,8 @@ MONITORING_REGISTRY=$(resolve_registry monitoring)
+ mkdir -p ${DIST_CHARTS_DIR}
+ 
+ # Prepare monitoring chart
+-helm pull https://charts.rancher.io/assets/rancher-monitoring-crd/rancher-monitoring-crd-${MONITORING_VERSION}.tgz -d ${DIST_CHARTS_DIR}
+-helm pull https://charts.rancher.io/assets/rancher-monitoring/rancher-monitoring-${MONITORING_VERSION}.tgz -d ${DIST_CHARTS_DIR}
++helm pull oci://registry.suse.com/rancher/catalog/rancher-monitoring-crd --version ${MONITORING_VERSION} -d ${DIST_CHARTS_DIR}
++helm pull oci://registry.suse.com/rancher/catalog/rancher-monitoring --version ${MONITORING_VERSION} -d ${DIST_CHARTS_DIR}
+ 
+ # patch rancher-monitoring chart to fix issues
+ PKG_PATCH_MONITORING_PATH="${ADDONS_PATH}/packaging/config/templates/patch/rancher-monitoring"
+@@ -40,8 +40,8 @@ tar zxvf ${DIST_CHARTS_DIR}/rancher-monitoring-crd-${MONITORING_VERSION}.tgz >/d
+ tar zxvf ${DIST_CHARTS_DIR}/rancher-monitoring-${MONITORING_VERSION}.tgz >/dev/null --warning=no-timestamp
+ 
+ # Prepare logging chart
+-helm pull https://charts.rancher.io/assets/rancher-logging-crd/rancher-logging-crd-${LOGGING_VERSION}.tgz -d ${DIST_CHARTS_DIR}
+-helm pull https://charts.rancher.io/assets/rancher-logging/rancher-logging-${LOGGING_VERSION}.tgz -d ${DIST_CHARTS_DIR}
++helm pull oci://registry.suse.com/rancher/catalog/rancher-logging-crd --version ${LOGGING_VERSION} -d ${DIST_CHARTS_DIR}
++helm pull oci://registry.suse.com/rancher/catalog/rancher-logging --version ${LOGGING_VERSION} -d ${DIST_CHARTS_DIR}
+ 
+ # make chart sanity check
+ tar zxvf ${DIST_CHARTS_DIR}/rancher-logging-crd-${LOGGING_VERSION}.tgz >/dev/null --warning=no-timestamp

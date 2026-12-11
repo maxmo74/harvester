@@ -29,6 +29,18 @@ if [ -z "${VERSION_SUFFIX:-}" ]; then
 fi
 export VERSION_SUFFIX="${VERSION_SUFFIX:-max1}"
 
+# Build-environment fixes (restricted/privileged build hosts, e.g. groucho):
+#   - scripts/prepare-addons-charts: pull charts from oci://registry.suse.com/rancher/catalog
+#   - scripts/lib/http: curl->tmp then mv (avoids EACCES writing into the bundle dir)
+# Applied idempotently: skipped if already present.
+if [ -f patches/build-env.patch ]; then
+  if git apply --check patches/build-env.patch 2>/dev/null; then
+    git apply patches/build-env.patch && echo ">> applied build-env fixes (patches/build-env.patch)"
+  else
+    echo ">> build-env fixes already present (skipping patches/build-env.patch)"
+  fi
+fi
+
 echo ">> branch: $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
 echo ">> VERSION_SUFFIX=${VERSION_SUFFIX}  (release will be branded <base-tag>-${VERSION_SUFFIX})"
 echo ">> exporting version env (build container has no .git)..."
