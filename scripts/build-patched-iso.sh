@@ -41,6 +41,19 @@ if [ -f patches/build-env.patch ]; then
   fi
 fi
 
+# Branded builds reuse the stock runtime images (the patch is installer-only).
+# Retag rancher/{harvester,harvester-webhook,harvester-upgrade}:<base> to the
+# branded tag and tell the build to use them locally. Only acts if the stock
+# base images are present locally (pull them first: docker pull rancher/harvester:<base>).
+BASE_TAG="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^prime-//')"
+BRANDED_TAG="${BASE_TAG}-${VERSION_SUFFIX}"
+if [ -n "${BASE_TAG}" ] && docker image inspect "rancher/harvester:${BASE_TAG}" >/dev/null 2>&1; then
+  for i in harvester harvester-webhook harvester-upgrade; do
+    docker tag "rancher/$i:${BASE_TAG}" "rancher/$i:${BRANDED_TAG}" 2>/dev/null && echo ">> retagged rancher/$i:${BASE_TAG} -> ${BRANDED_TAG}"
+  done
+  export USE_LOCAL_IMAGES="${USE_LOCAL_IMAGES:-${BRANDED_TAG}}"
+fi
+
 echo ">> branch: $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
 echo ">> VERSION_SUFFIX=${VERSION_SUFFIX}  (release will be branded <base-tag>-${VERSION_SUFFIX})"
 echo ">> exporting version env (build container has no .git)..."

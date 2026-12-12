@@ -196,28 +196,73 @@ harvester.os.password=<sha512crypt hash>  # single-quote the whole cmdline so gr
   any other value fails.
 - **Boot order**: after install, detach the ISO / boot from disk first, or the
   VM reboots into the ISO and re-runs the `automatic` install in a loop.
+- **Power off after install (avoids the loop entirely).** Add
+  `cos.install.power_off=true` to the cmdline. `cos-installer-shutdown` greps
+  `/proc/cmdline` for that literal and runs `poweroff -f` instead of rebooting.
+  You then detach the ISO and start the VM to boot the installed disk.
+- **`qm set --boot` needs a full stop/start, NOT `qm reset`.** A `reset` keeps
+  the *running* boot order (the change is only pending). Use `qm stop` +
+  `qm start` for the ISO (or disk) to actually boot first. Symptom of getting
+  this wrong: the installed OS comes back (SSH works, uptime = time since
+  reset) and the installer never runs.
 - **Install duration**: ~60–75 min on a small VM (4 vCPU). The installer builds
   3 cOS states (active/passive/recovery), each doing a full RKE2 image preload.
   This is normal, not a hang/loop.
 
 ---
 
-## 5. Known limitation: full Harvester UI bootstrap
+## 5. Full Harvester UI bootstrap (SOLVED via branded build)
 
-The **installer-layer** feature is fully proven. However, booting the *full*
-Harvester UI (`harvester-system`) on a custom build tag requires the Harvester
-**charts** to be versioned to match the build tag. A custom build tags
-everything `0.0.0-HEAD-<version>`; if you reuse the stock `harvester-cluster-repo`
-image (charts versioned `1.9.x`), Rancher errors with:
+Earlier custom builds hit:
 
 ```
 no chart version found for harvester-0.0.0-HEAD-<version>
 ```
 
-Fixing this means **building the `harvester-cluster-repo` chart image from
-source** so its chart version matches the build tag (plus consistently retagging
-all component images). That chart-packaging step is the remaining work for a
-fully-bootstrapping custom ISO and is **independent of this installer patch**.
+**Root cause.** The installer renders the `harvester`/`harvester-crd`
+`ManagedChart` with `version: {{ .HarvesterChartVersion }}` (a build-time ldflag
+== `CHART_VERSION` from `scripts/version`). Fleet installs that exact chart
+version from the bundled `harvester-cluster-repo` image. If you reuse the stock
+`harvester-cluster-repo` image (charts versioned `1.9.1`) while the installer
+asks for `0.0.0-HEAD-<sha>`, the versions diverge and the chart never installs
+(`harvester-system` stays empty).
+
+**Fix (this is what the branded build does).** Make the version deterministic so
+the installer and the bundled charts agree, and build the cluster-repo from
+source so its charts carry that version:
+
+1. Build with `VERSION_SUFFIX` set (see §1b). `gen-version-env` then writes a
+   deterministic `scripts/.version_env` (`CHART_VERSION=1.9.1-max1`) that BOTH
+   the installer stage and `prepare-harvester-charts`/`patch-harvester` source,
+   so `HarvesterChartVersion == bundled chart version == 1.9.1-max1`.
+2. Do **not** reuse a stock `harvester-cluster-repo`. `make build-iso` builds it
+   from source (`package/harvester-repo`) with the stamped chart version.
+3. Retag the stock runtime images (`rancher/harvester`,
+   `rancher/harvester-webhook`, `rancher/harvester-upgrade`) to `IMAGE_PUSH_TAG`
+   (`v1.9.1-max1`) and set `USE_LOCAL_IMAGES=v1.9.1-max1` — the patch is
+   installer-only, so the runtime images are functionally stock `v1.9.1`.
+
+Verified on a fresh install: `harvester-cluster-repo:v1.9.1-max1` serves
+`harvester-1.9.1-max1.tgz`; the `ManagedChart` requests `1.9.1-max1`; they match
+and `harvester-system` + `longhorn-system` + KubeVirt all deploy.
+
+```bash
+# on the build host, from the tooling branch:
+for i in harvester harvester-webhook harvester-upgrade; do
+  docker tag rancher/$i:v1.9.1 rancher/$i:v1.9.1-max1
+done
+VERSION_SUFFIX=max1 USE_LOCAL_IMAGES=v1.9.1-max1 CI=1 make build-iso
+```
+
+### Runtime resource requirements (important for the lab)
+
+A single-node Harvester runs the FULL stack (RKE2 + Rancher + Fleet + Harvester
++ KubeVirt + Longhorn + monitoring). It needs **>= 8 vCPU and >= 16 GiB RAM**
+(Harvester's own minimum). A 4 vCPU / 6 GiB VM boots RKE2 fine and even deploys
+the charts, but then thrashes: `Insufficient cpu` / `OutOfcpu`, OOM, pods stuck
+`Unknown`/`Pending`. The installer-layer patch (`/22`, `max_pods=500`) is
+proven on a 4c/6G single node; only the full UI needs the bigger VM. Plan
+~16 GiB/node for any multi-node cross-node test.
 
 ---
 
