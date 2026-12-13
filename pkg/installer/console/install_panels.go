@@ -2582,6 +2582,9 @@ func addConfirmInstallPanel(c *Console) error {
 			options += "disable SSH password auth: yes\n"
 		}
 		options += string(installBytes)
+		if warning := c.config.PodDensityWarning(); warning != "" {
+			options += "\n" + warning + "\n"
+		}
 		logrus.Debug("cfm cfg: ", fmt.Sprintf("%+v", c.config.Install))
 		if !c.config.Install.Silent {
 			if alreadyInstalled {
@@ -2820,6 +2823,11 @@ func addInstallPanel(c *Console) error {
 				logrus.Error(msg)
 				printToPanel(c.Gui, msg, installPanel)
 				return
+			}
+
+			// Unacknowledged preflight warnings can halt automatic installs.
+			if warning := c.config.PodDensityWarning(); warning != "" {
+				logrus.Warn(warning)
 			}
 
 			webhooks, err := PrepareWebhooks(c.config.Webhooks, getWebhookContext(c.config))

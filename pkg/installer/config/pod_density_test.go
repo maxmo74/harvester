@@ -81,6 +81,25 @@ func TestValidateClusterNetworking(t *testing.T) {
 	}
 }
 
+func TestPodDensityWarning(t *testing.T) {
+	c := NewHarvesterConfig()
+	c.Install.Mode = ModeCreate
+	for _, pods := range []int{0, 150, 200} {
+		c.MaxPods = pods
+		assert.Empty(t, c.PodDensityWarning())
+	}
+	c.MaxPods = 201
+	assert.Contains(t, c.PodDensityWarning(), "201 (default 200)")
+	c.Install.Mode = ModeJoin
+	c.MaxPods = 500
+	assert.Contains(t, c.PodDensityWarning(), "logical CPUs")
+	c.SkipChecks = true
+	assert.Empty(t, c.PodDensityWarning())
+	c.SkipChecks = false
+	c.Install.Mode = ""
+	assert.Empty(t, c.PodDensityWarning())
+}
+
 func TestPodDensityRendering(t *testing.T) {
 	c := NewHarvesterConfig()
 	for _, name := range []string{"rke2-90-harvester-agent.yaml", "rke2-90-harvester-server.yaml", "rancherd-10-harvester.yaml"} {

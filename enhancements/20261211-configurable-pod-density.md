@@ -47,6 +47,17 @@ neither changes the cluster nor proves a match. The installer does not retrieve
 the live prefix. An incorrect declaration could allow a limit too high for the
 actual subnet. Confirm the cluster setting before joining.
 
+Above the Harvester default of 200, create and join show the requested limit
+and detected logical CPU count at confirmation and log a non-blocking advisory
+at install time. Automatic installs require no extra acknowledgement. Setting
+`skipchecks` suppresses this advisory, not the address validation.
+
+The [SIG Scalability thresholds](https://github.com/kubernetes/community/blob/master/sig-scalability/configs-and-limits/thresholds.md)
+list `min(110, 10 × cores)` for pods per node. This is a performance reference,
+not a kubelet enforcement rule or a sizing formula for higher densities.
+Logical CPUs may share physical cores. Measure CPU and memory headroom under
+peak load, including VM migration and pod churn, before raising density.
+
 ### API changes
 
 Optional installer fields (JSON names shown as YAML):
