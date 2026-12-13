@@ -448,6 +448,14 @@ func (c *HarvesterConfig) EffectiveMaxPods() int {
 	return c.MaxPods
 }
 
+// PodDensityWarning is advisory only, including for unattended installs.
+func (c *HarvesterConfig) PodDensityWarning() string {
+	if c.SkipChecks || c.EffectiveMaxPods() <= MaxPods || (c.Install.Mode != ModeCreate && c.Install.Mode != ModeJoin) {
+		return ""
+	}
+	return fmt.Sprintf("High pod limit: %d (default %d), %d logical CPUs detected.\nCheck CPU and memory headroom under peak load and pod churn.", c.EffectiveMaxPods(), MaxPods, runtime.NumCPU())
+}
+
 // EffectiveNodeCIDRMaskSize returns the configured IPv4 per-node pod CIDR prefix
 // length, falling back to the upstream default (/24) when the option is omitted.
 func (c *HarvesterConfig) EffectiveNodeCIDRMaskSize() int {

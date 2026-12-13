@@ -1,6 +1,6 @@
-From c62b0dff370b4cd5a90f54a7a9b7b1cc5215255e Mon Sep 17 00:00:00 2001
+From e03185c564083c03fa1d54f520cf6efe340695dd Mon Sep 17 00:00:00 2001
 From: Massimo <maxmo74@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 13:32:08 +0000
+Date: Sun, 13 Dec 2026 17:11:15 +0000
 Subject: [PATCH] Configure IPv4 node subnets and pod capacity across install,
  promotion and upgrade
 
@@ -8,19 +8,19 @@ Subject: [PATCH] Configure IPv4 node subnets and pod capacity across install,
  .../charts/harvester/templates/configmap.yaml |   4 +
  .../validating-admission-policy.yaml          |   5 +
  deploy/charts/harvester/values.yaml           |   2 +
- .../20261211-configurable-pod-density.md      | 128 +++++++++++++++++
- package/upgrade/tests/test_detect_max_pods.sh |  54 ++++++++
- package/upgrade/upgrade_node.sh               |  55 +++++++-
- pkg/installer/config/config.go                | 115 +++++++++++++++-
- pkg/installer/config/pod_density_test.go      | 119 ++++++++++++++++
+ .../20261211-configurable-pod-density.md      | 139 ++++++++++++++++++
+ package/upgrade/tests/test_detect_max_pods.sh |  54 +++++++
+ package/upgrade/upgrade_node.sh               |  55 ++++++-
+ pkg/installer/config/config.go                | 123 +++++++++++++++-
+ pkg/installer/config/pod_density_test.go      | 138 +++++++++++++++++
  .../templates/rancherd-10-harvester.yaml      |   3 +
  .../templates/rke2-90-harvester-agent.yaml    |   3 +
  .../templates/rke2-90-harvester-server.yaml   |   4 +
  pkg/installer/console/constant.go             |   7 +-
- pkg/installer/console/install_panels.go       | 129 +++++++++++++++++-
- pkg/installer/console/validator.go            |   8 ++
+ pkg/installer/console/install_panels.go       | 137 ++++++++++++++++-
+ pkg/installer/console/validator.go            |   8 +
  scripts/test-pod-density.sh                   |  19 +++
- 15 files changed, 641 insertions(+), 14 deletions(-)
+ 15 files changed, 687 insertions(+), 14 deletions(-)
  create mode 100644 enhancements/20261211-configurable-pod-density.md
  create mode 100755 package/upgrade/tests/test_detect_max_pods.sh
  create mode 100644 pkg/installer/config/pod_density_test.go
@@ -72,10 +72,10 @@ index 051271bf..74b573d2 100644
    clusterDNS: 10.53.0.10
 diff --git a/enhancements/20261211-configurable-pod-density.md b/enhancements/20261211-configurable-pod-density.md
 new file mode 100644
-index 00000000..7dc01fac
+index 00000000..b00a21d8
 --- /dev/null
 +++ b/enhancements/20261211-configurable-pod-density.md
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,139 @@
 +# Configure per-node IPv4 pod subnets and kubelet pod capacity
 +
 +## Summary
@@ -124,6 +124,17 @@ index 00000000..7dc01fac
 +neither changes the cluster nor proves a match. The installer does not retrieve
 +the live prefix. An incorrect declaration could allow a limit too high for the
 +actual subnet. Confirm the cluster setting before joining.
++
++Above the Harvester default of 200, create and join show the requested limit
++and detected logical CPU count at confirmation and log a non-blocking advisory
++at install time. Automatic installs require no extra acknowledgement. Setting
++`skipchecks` suppresses this advisory, not the address validation.
++
++The [SIG Scalability thresholds](https://github.com/kubernetes/community/blob/master/sig-scalability/configs-and-limits/thresholds.md)
++list `min(110, 10 × cores)` for pods per node. This is a performance reference,
++not a kubelet enforcement rule or a sizing formula for higher densities.
++Logical CPUs may share physical cores. Measure CPU and memory headroom under
++peak load, including VM migration and pod churn, before raising density.
 +
 +### API changes
 +
@@ -353,7 +364,7 @@ index 89d20958..65a28d30 100755
    set_reserved_resource
    set_rke2_device_permissions
 diff --git a/pkg/installer/config/config.go b/pkg/installer/config/config.go
-index c3a7a8f0..65ef4291 100644
+index c3a7a8f0..9e3d8f83 100644
 --- a/pkg/installer/config/config.go
 +++ b/pkg/installer/config/config.go
 @@ -36,7 +36,24 @@ const (
@@ -404,7 +415,7 @@ index c3a7a8f0..65ef4291 100644
  	}
  
  	if len(labelStrs) > 0 {
-@@ -408,12 +431,96 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
+@@ -408,12 +431,104 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
  
  // make system:kube cpu reservation ration 2:3
  func (c *HarvesterConfig) GetSystemReserved() string {
@@ -425,6 +436,14 @@ index c3a7a8f0..65ef4291 100644
 +		return MaxPods
 +	}
 +	return c.MaxPods
++}
++
++// PodDensityWarning is advisory only, including for unattended installs.
++func (c *HarvesterConfig) PodDensityWarning() string {
++	if c.SkipChecks || c.EffectiveMaxPods() <= MaxPods || (c.Install.Mode != ModeCreate && c.Install.Mode != ModeJoin) {
++		return ""
++	}
++	return fmt.Sprintf("High pod limit: %d (default %d), %d logical CPUs detected.\nCheck CPU and memory headroom under peak load and pod churn.", c.EffectiveMaxPods(), MaxPods, runtime.NumCPU())
 +}
 +
 +// EffectiveNodeCIDRMaskSize returns the configured IPv4 per-node pod CIDR prefix
@@ -505,10 +524,10 @@ index c3a7a8f0..65ef4291 100644
  func (c HarvesterConfig) ShouldCreateDataPartitionOnOsDisk() bool {
 diff --git a/pkg/installer/config/pod_density_test.go b/pkg/installer/config/pod_density_test.go
 new file mode 100644
-index 00000000..de0c66fb
+index 00000000..90f9eb6f
 --- /dev/null
 +++ b/pkg/installer/config/pod_density_test.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,138 @@
 +package config
 +
 +import (
@@ -590,6 +609,25 @@ index 00000000..de0c66fb
 +			}
 +		})
 +	}
++}
++
++func TestPodDensityWarning(t *testing.T) {
++	c := NewHarvesterConfig()
++	c.Install.Mode = ModeCreate
++	for _, pods := range []int{0, 150, 200} {
++		c.MaxPods = pods
++		assert.Empty(t, c.PodDensityWarning())
++	}
++	c.MaxPods = 201
++	assert.Contains(t, c.PodDensityWarning(), "201 (default 200)")
++	c.Install.Mode = ModeJoin
++	c.MaxPods = 500
++	assert.Contains(t, c.PodDensityWarning(), "logical CPUs")
++	c.SkipChecks = true
++	assert.Empty(t, c.PodDensityWarning())
++	c.SkipChecks = false
++	c.Install.Mode = ""
++	assert.Empty(t, c.PodDensityWarning())
 +}
 +
 +func TestPodDensityRendering(t *testing.T) {
@@ -693,7 +731,7 @@ index 48755f4c..dd350da4 100644
  	clusterTokenCreateNote = "Note: The token is used for adding nodes to the cluster"
  	clusterTokenJoinNote   = "Note: Input the token of the existing cluster"
 diff --git a/pkg/installer/console/install_panels.go b/pkg/installer/console/install_panels.go
-index 4021441c..9faee22b 100644
+index 4021441c..a7a54046 100644
 --- a/pkg/installer/console/install_panels.go
 +++ b/pkg/installer/console/install_panels.go
 @@ -1351,7 +1351,7 @@ func addHostnamePanel(c *Console) error {
@@ -885,6 +923,28 @@ index 4021441c..9faee22b 100644
  	// set up notes panels
  	notePanel := widgets.NewPanel(c.Gui, clusterNetworkNotePanel)
  	notePanel.Focus = false
+@@ -2457,6 +2582,9 @@ func addConfirmInstallPanel(c *Console) error {
+ 			options += "disable SSH password auth: yes\n"
+ 		}
+ 		options += string(installBytes)
++		if warning := c.config.PodDensityWarning(); warning != "" {
++			options += "\n" + warning + "\n"
++		}
+ 		logrus.Debug("cfm cfg: ", fmt.Sprintf("%+v", c.config.Install))
+ 		if !c.config.Install.Silent {
+ 			if alreadyInstalled {
+@@ -2697,6 +2825,11 @@ func addInstallPanel(c *Console) error {
+ 				return
+ 			}
+ 
++			// Unacknowledged preflight warnings can halt automatic installs.
++			if warning := c.config.PodDensityWarning(); warning != "" {
++				logrus.Warn(warning)
++			}
++
+ 			webhooks, err := PrepareWebhooks(c.config.Webhooks, getWebhookContext(c.config))
+ 			if err != nil {
+ 				msg := fmt.Sprintf("Invalid webhook: %s", err)
 diff --git a/pkg/installer/console/validator.go b/pkg/installer/console/validator.go
 index ec64c540..ddc9182d 100644
 --- a/pkg/installer/console/validator.go

@@ -1,4 +1,8 @@
-# Build and validate v1.9.1-max2
+# Build and validate v1.9.1-max3
+
+Above 200 pods, check the logical CPU count and capacity advisory on create
+and join confirmation. Automatic installs log it without pausing. `skipchecks`
+suppresses the advisory. Check that 200 does not trigger it.
 
 ## Build
 
@@ -9,8 +13,8 @@ Check out `lab/pod-density-tooling` with release tags, then run:
 
 ```bash
 set -o pipefail
-scripts/build-patched-iso.sh 2>&1 | tee ../build-max2.log
-sha256sum -c dist/artifacts/harvester-v1.9.1-max2-amd64.iso.sha256
+scripts/build-patched-iso.sh 2>&1 | tee ../build-max3.log
+sha256sum -c dist/artifacts/harvester-v1.9.1-max3-amd64.iso.sha256
 ```
 
 The wrapper checks version metadata, retags the unmodified controller and
@@ -18,8 +22,8 @@ webhook, and builds a derivative of the stock upgrade image containing this
 checkout's installer and upgrade script. It compares both files and runs the
 upgrade fixtures inside the image before building the ISO. The promotion
 script comes from the custom Helm chart. No Docker registry push is required.
-Check `scripts/.version_env` for `CHART_VERSION="1.9.1-max2"` and verify the
-bundled cluster repository contains `harvester-1.9.1-max2.tgz` before use.
+Check `scripts/.version_env` for `CHART_VERSION="1.9.1-max3"` and verify the
+bundled cluster repository contains `harvester-1.9.1-max3.tgz` before use.
 GitHub source commits are not downloadable ISO releases.
 
 ## Three fresh VMs
@@ -70,7 +74,7 @@ failover does not prove new allocations: add a temporary fresh worker if possibl
 Verify above 254 distinct pod IPs separately from total pod count.
 
 For upgrades use a supported source/target version pair and a target built
-with this change. Do not assume a same-base `max1` to `max2` transition is
+with this change. Do not assume a same-base `max2` to `max3` transition is
 accepted by the upgrade matrix. Check the actual upgrade job image, pod limits,
 other kubelet flags and promotion values after upgrade. Preserve logs and IDs.
 
