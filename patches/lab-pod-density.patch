@@ -1,65 +1,388 @@
-From f829a7f8190d1aeaad55c9aad0793cd519d699ec Mon Sep 17 00:00:00 2001
-From: lab <lab@local>
-Date: Wed, 9 Dec 2026 21:59:22 +0000
-Subject: [PATCH] installer: configurable per-node pod CIDR prefix and max-pods
- (experimental)
+From c62b0dff370b4cd5a90f54a7a9b7b1cc5215255e Mon Sep 17 00:00:00 2001
+From: Massimo <maxmo74@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:32:08 +0000
+Subject: [PATCH] Configure IPv4 node subnets and pod capacity across install,
+ promotion and upgrade
 
-Adds install.node_cidr_mask_size (IPv4 per-node pod CIDR prefix, /21../24)
-and install.max_pods (kubelet max-pods, default 200, prototype ceiling 1000)
-to the interactive ISO wizard and unattended YAML config.
-
-- config.go: presence-aware fields (0=unset->default), EffectiveMaxPods /
-  EffectiveNodeCIDRMaskSize getters, ValidateClusterNetworking capacity+range
-  validation; wires effective maxPods into GetKubeletArgs/GetSystemReserved/
-  GetKubeReserved.
-- rke2-90-harvester-server.yaml: emits kube-controller-manager-arg
-  node-cidr-mask-size-ipv4 only when set (default installs unchanged).
-- install_panels.go/constant.go: two wizard inputs + validators + navigation.
-- validator.go: ValidateClusterNetworking on create/join.
-- pod_density_test.go: unit tests for getters + validation table.
-
-Option A join model: values are per-node install config; a join node must carry
-matching values (cluster-wide authoritative fetch is a documented follow-up).
-EXPERIMENTAL: not a supported/benchmarked pod density. Not compiled/tested yet.
 ---
- pkg/installer/config/config.go                | 118 ++++++++++++++-
- pkg/installer/config/pod_density_test.go      |  85 +++++++++++
+ .../charts/harvester/templates/configmap.yaml |   4 +
+ .../validating-admission-policy.yaml          |   5 +
+ deploy/charts/harvester/values.yaml           |   2 +
+ .../20261211-configurable-pod-density.md      | 128 +++++++++++++++++
+ package/upgrade/tests/test_detect_max_pods.sh |  54 ++++++++
+ package/upgrade/upgrade_node.sh               |  55 +++++++-
+ pkg/installer/config/config.go                | 115 +++++++++++++++-
+ pkg/installer/config/pod_density_test.go      | 119 ++++++++++++++++
+ .../templates/rancherd-10-harvester.yaml      |   3 +
+ .../templates/rke2-90-harvester-agent.yaml    |   3 +
  .../templates/rke2-90-harvester-server.yaml   |   4 +
- pkg/installer/console/constant.go             |   6 +-
- pkg/installer/console/install_panels.go       | 134 ++++++++++++++++++
+ pkg/installer/console/constant.go             |   7 +-
+ pkg/installer/console/install_panels.go       | 129 +++++++++++++++++-
  pkg/installer/console/validator.go            |   8 ++
- 6 files changed, 350 insertions(+), 5 deletions(-)
+ scripts/test-pod-density.sh                   |  19 +++
+ 15 files changed, 641 insertions(+), 14 deletions(-)
+ create mode 100644 enhancements/20261211-configurable-pod-density.md
+ create mode 100755 package/upgrade/tests/test_detect_max_pods.sh
  create mode 100644 pkg/installer/config/pod_density_test.go
+ create mode 100755 scripts/test-pod-density.sh
 
+diff --git a/deploy/charts/harvester/templates/configmap.yaml b/deploy/charts/harvester/templates/configmap.yaml
+index d3098ad4..2b5a97b8 100644
+--- a/deploy/charts/harvester/templates/configmap.yaml
++++ b/deploy/charts/harvester/templates/configmap.yaml
+@@ -82,6 +82,10 @@ data:
+     cluster-cidr: {{ .Values.promote.clusterPodCIDR }}
+     service-cidr: {{ .Values.promote.clusterServiceCIDR }}
+     cluster-dns: {{ .Values.promote.clusterDNS }}
++    {{- with .Values.promote.nodeCIDRMaskSize }}
++    kube-controller-manager-arg:
++      - "node-cidr-mask-size-ipv4={{ . }}"
++    {{- end }}
+     tls-san:
+       - $VIP
+     audit-policy-file: /etc/rancher/rke2/config.yaml.d/92-harvester-kube-audit-policy.yaml
+diff --git a/deploy/charts/harvester/templates/validating-admission-policy.yaml b/deploy/charts/harvester/templates/validating-admission-policy.yaml
+index a5546f00..e3ae9cbe 100644
+--- a/deploy/charts/harvester/templates/validating-admission-policy.yaml
++++ b/deploy/charts/harvester/templates/validating-admission-policy.yaml
+@@ -36,6 +36,11 @@ spec:
+   - name: oldClusterDNS
+     expression: "'clusterDNS' in oldObject.spec.values.promote ? oldObject.spec.values.promote.clusterDNS : ''"
+   validations:
++  - expression: >-
++      (has(oldObject.spec.values.promote.nodeCIDRMaskSize) ? oldObject.spec.values.promote.nodeCIDRMaskSize : 24) ==
++      (has(object.spec.values.promote.nodeCIDRMaskSize) ? object.spec.values.promote.nodeCIDRMaskSize : 24)
++    message: 'The per-node pod CIDR prefix is immutable.'
++    reason: Invalid
+   - expression: |-
+       (variables.oldPodCIDR == "" || variables.newPodCIDR == variables.oldPodCIDR) &&
+       (variables.oldServiceCIDR == "" || variables.newServiceCIDR == variables.oldServiceCIDR )&&
+diff --git a/deploy/charts/harvester/values.yaml b/deploy/charts/harvester/values.yaml
+index 051271bf..74b573d2 100644
+--- a/deploy/charts/harvester/values.yaml
++++ b/deploy/charts/harvester/values.yaml
+@@ -645,6 +645,8 @@ enableGoCoverDir: false
+ # their values must match those provided during Harvester installation, and
+ # cannot be modified post-installation.
+ promote:
++  # Omit the controller-manager override for existing installations.
++  nodeCIDRMaskSize: null
+   clusterPodCIDR: 10.52.0.0/16
+   clusterServiceCIDR: 10.53.0.0/16
+   clusterDNS: 10.53.0.10
+diff --git a/enhancements/20261211-configurable-pod-density.md b/enhancements/20261211-configurable-pod-density.md
+new file mode 100644
+index 00000000..7dc01fac
+--- /dev/null
++++ b/enhancements/20261211-configurable-pod-density.md
+@@ -0,0 +1,128 @@
++# Configure per-node IPv4 pod subnets and kubelet pod capacity
++
++## Summary
++
++Allow operators to choose a node subnet size when creating a Harvester cluster
++and a kubelet pod limit when installing each node. Omission preserves the
++existing `/24` controller-manager default and `max-pods=200`. This is a proposal
++for configuration, not a new supported VM or pod density.
++
++### Related issues
++
++- [#2707](https://github.com/harvester/harvester/issues/2707): raising the default from 110 to 200.
++- [#5894](https://github.com/harvester/harvester/issues/5894): later RKE2 files replacing kubelet arguments.
++- [#5602](https://github.com/harvester/harvester/issues/5602): documenting VM capacity per node.
++
++## Motivation
++
++Platform services and VM workloads compete for pod slots. Raising only the
++kubelet limit does not increase the IPv4 address budget. Conversely, assigning
++larger subnets consumes the cluster pool faster without raising the kubelet limit.
++
++### Goals
++
++- Configure both values in the installer without editing RKE2 files by hand.
++- Keep the node prefix consistent when agents become management nodes.
++- Preserve intentional kubelet settings through upgrades.
++
++### Non-goals
++
++Changing an existing cluster's prefix, IPv6 density tuning, dashboard controls,
++resource sizing and guarantees about scheduling 500 workloads are out of scope.
++
++## Proposal
++
++### User stories
++
++An operator planning dense nodes can allocate `/22` subnets and advertise 500
++pod slots per node. An operator accepting defaults needs no new configuration.
++A smaller worker can use a lower kubelet limit with the same cluster prefix.
++
++### User experience in detail
++
++On create, enter `22` and `500` in the cluster networking page. On join, enter
++the existing cluster prefix and this node's limit in the capacity page. Blank
++or zero selects defaults. The join prefix is a **local validation input**: it
++neither changes the cluster nor proves a match. The installer does not retrieve
++the live prefix. An incorrect declaration could allow a limit too high for the
++actual subnet. Confirm the cluster setting before joining.
++
++### API changes
++
++Optional installer fields (JSON names shown as YAML):
++
++```yaml
++install:
++  nodeCidrMaskSize: 22
++  maxPods: 500
++```
++
++Kernel command-line equivalents:
++
++```text
++harvester.install.node_cidr_mask_size=22 harvester.install.max_pods=500
++```
++
++## Design
++
++### Implementation overview
++
++```text
++create: nodeCidrMaskSize ─┬─ initial server RKE2 config
++                          └─ ManagedChart promote.nodeCIDRMaskSize
++                              └─ promotion job → promoted server RKE2 config
++create/join: maxPods ─────── local kubelet arguments and CPU reservation input
++```
++
++The initial server and promotion job both emit `node-cidr-mask-size-ipv4`
++only for an explicit prefix. The Helm value follows the existing cluster CIDRs.
++The ManagedChart admission policy compares effective prefixes (absent means
++24) on updates with existing promotion values. Persisted Node CIDRs alone do
++not configure a new controller-manager. The agent config remains on promoted
++nodes and supplies the kubelet arguments.
++
++The installer checks local ranges and the IPv4 pool before rendering. It uses
++zero as the unset sentinel. Proposed policy, open to maintainer review:
++
++- `/21` through `/24`; the node prefix cannot be shorter than the pool prefix.
++- `1` through `1000` pods, subject to `2^(32 - prefix) - 16`. The reserve is a
++  planning allowance, not an exact CNI limit. Very low limits can prevent
++  platform services from starting. The existing CPU formula adds a flat 400m
++  above 110, not a proportional increase from 200 to 500.
++- With a `/16` pool, the theoretical subnet count is `2^(node prefix - 16)`.
++
++| Node prefix | Address budget after reserve | Node subnets |
++|---|---:|---:|
++| /24 | 240 | 256 |
++| /23 | 496 | 128 |
++| /22 | 1008 | 64 |
++| /21 | 2032 | 32 |
++
++### Test plan
++
++Run `bash scripts/test-pod-density.sh` with the project build dependencies.
++It checks local validation, installer rendering, promotion rendering and upgrade
++fixtures. A previous single-node build advertised `/22` and 500 slots; this is
++not evidence of multi-node failover or sustained density.
++
++1. Compare a default install with upstream. Create `/22` + 500, join one node
++   interactively and one unattended. Check distinct subnets, live kubelet
++   limits, DNS, cross-node pod and service traffic.
++2. Inspect all three controller-manager command lines after promotion. Test
++   admission rejection of prefix changes, leadership transfer, reboots and VM
++   migration. Verify allocation of a **new** subnet after leadership changes.
++3. Exercise upgrades with the modified upgrade image, including a legacy
++   install. Check ManagedChart values, unrelated kubelet arguments and limits.
++4. Measure pod slots and distinct pod IPs separately. Exercise more than 254
++   pod IPs on one node and approach 500 total pods only if resources permit.
++
++### Upgrade strategy
++
++The upgrade script uses the installer-owned `90-harvester-*` kubelet lists.
++It removes only a recognized standalone default `99-max-pods.yaml` override;
++otherwise custom overrides, conflicting values and invalid limits require
++operator review. Nodes without a configured limit get an additive default.
++Legacy 110 is migrated to 200; the installer marks an explicit choice in the
++agent file to distinguish intentional 110. Preserve the marker when editing
++that file. No existing node subnets are reallocated. The target upgrade image
++and chart must contain these changes; stock releases do not provide them.
+diff --git a/package/upgrade/tests/test_detect_max_pods.sh b/package/upgrade/tests/test_detect_max_pods.sh
+new file mode 100755
+index 00000000..c45257c7
+--- /dev/null
++++ b/package/upgrade/tests/test_detect_max_pods.sh
+@@ -0,0 +1,54 @@
++#!/usr/bin/env bash
++# Run with Bash, mikefarah/yq v4 and jq. Never source the host upgrade entry point.
++set -euo pipefail
++src=$(dirname "$0")/../upgrade_node.sh
++HOST_DIR=$(mktemp -d)
++trap 'rm -rf "$HOST_DIR"' EXIT
++awk '/^MAX_PODS(_CEILING)?=/{print} /^set_max_pods\(\) \{/,/^}/' "$src" > "$HOST_DIR/functions"
++source "$HOST_DIR/functions"
++dir=$HOST_DIR/etc/rancher/rke2/config.yaml.d
++mkdir -p "$dir"
++a=$dir/90-harvester-agent.yaml
++s=$dir/90-harvester-server.yaml
++o=$dir/99-max-pods.yaml
++fixture() {
++  printf 'kubelet-arg:\n- "max-pods=%s"\n- "node-labels=zone=test"\n' "$2" > "$1"
++}
++reject() {
++  if set_max_pods; then echo "expected rejection: $1" >&2; exit 1; fi
++}
++set_max_pods
++set_max_pods
++grep -q 'max-pods=200' "$o"
++for n in 110 150 200 500 1000; do
++  MAX_PODS=200
++  fixture "$a" "$n"
++  fixture "$s" "$n"
++  echo '# harvester: explicit max_pods' >> "$a"
++  printf 'kubelet-arg:\n- "max-pods=200"\n' > "$o"
++  set_max_pods
++  [[ $MAX_PODS == "$n" && ! -e $o ]]
++  grep -q 'node-labels=zone=test' "$a"
++done
++MAX_PODS=200
++fixture "$a" 110
++fixture "$s" 110
++set_max_pods
++for f in "$a" "$s"; do
++  grep -q 'max-pods=200' "$f"
++  grep -q 'node-labels=zone=test' "$f"
++done
++fixture "$a" 500
++reject conflict
++rm "$s"
++set_max_pods
++[[ $MAX_PODS == 500 ]]
++fixture "$o" 200
++reject custom-override
++grep -q 'node-labels=zone=test' "$o"
++rm "$o"
++for n in 0 1001 bad; do fixture "$a" "$n"; reject "$n"; done
++fixture "$a" 500
++echo '- "max-pods=500"' >> "$a"
++reject duplicate
++echo 'Upgrade pod-capacity checks passed'
+diff --git a/package/upgrade/upgrade_node.sh b/package/upgrade/upgrade_node.sh
+index 89d20958..65a28d30 100755
+--- a/package/upgrade/upgrade_node.sh
++++ b/package/upgrade/upgrade_node.sh
+@@ -6,6 +6,9 @@ source $SCRIPT_DIR/lib.sh
+ UPGRADE_TMP_DIR=$HOST_DIR/usr/local/upgrade_tmp
+ STATE_DIR=$HOST_DIR/run/initramfs/cos-state
+ MAX_PODS=200
++# Upper bound mirrored from the installer (config.MaxPodsCeiling); upgrade never
++# accepts a configured value above this.
++MAX_PODS_CEILING=1000
+ 
+ cleanup_incomplete_state_file() {
+   STATE_FILE=${STATE_DIR}/state.yaml
+@@ -439,12 +442,50 @@ disable:
+ EOF
+ }
+ 
+-# host / is mounted under /host in the upgrade pod
++# RKE2 replaces kubelet-arg lists across files. Prefer the installer's list and
++# remove only a known standalone upgrade override (harvester/harvester#5894).
+ set_max_pods() {
+-cat > /host/etc/rancher/rke2/config.yaml.d/99-max-pods.yaml <<EOF
+-kubelet-arg:
+-- "max-pods=$MAX_PODS"
+-EOF
++  local dir="$HOST_DIR/etc/rancher/rke2/config.yaml.d"
++  local override="$dir/99-max-pods.yaml" configured='' f arg
++  for f in "$dir/90-harvester-agent.yaml" "$dir/90-harvester-server.yaml"; do
++    [ -f "$f" ] || continue
++    arg=$(yq -r '.["kubelet-arg"][]? | select(test("^(--)?max-pods(=|$)"))' "$f") || return 1
++    [ -n "$arg" ] || continue
++    if [[ ! $arg =~ ^(--)?max-pods=([1-9][0-9]{0,3})$ ]] || (( BASH_REMATCH[2] > MAX_PODS_CEILING )); then
++      echo "Invalid or duplicate max-pods in $f" >&2
++      return 1
++    fi
++    if [[ -n $configured && $configured != "${arg##*=}" ]]; then
++      echo "Conflicting max-pods in $dir/90-harvester-{agent,server}.yaml" >&2
++      return 1
++    fi
++    configured=${arg##*=}
++  done
++
++  if [ -e "$override" ]; then
++    # Never overwrite an operator-managed file with additional settings.
++    yq -o=json '.' "$override" | jq -e '. == {"kubelet-arg":["max-pods=200"]} or
++      . == {"kubelet-arg+":["max-pods=200"]}' >/dev/null || {
++      echo "Review custom $override before upgrading" >&2
++      return 1
++    }
++  fi
++
++  if [[ -z $configured ]]; then
++    printf 'kubelet-arg+:\n- "max-pods=%s"\n' "$MAX_PODS" > "$override"
++    return
++  fi
++  # The agent file is installed on every role. Distinguish explicit 110 from
++  # the historical 110 default, without rewriting the installer's files.
++  if [[ $configured == 110 ]] && ! grep -qx '# harvester: explicit max_pods' "$dir/90-harvester-agent.yaml"; then
++    for f in "$dir/90-harvester-agent.yaml" "$dir/90-harvester-server.yaml"; do
++      [ -f "$f" ] || continue
++      yq -i '(.["kubelet-arg"][]? | select(test("^(--)?max-pods=110$"))) = "max-pods=200"' "$f" || return 1
++    done
++  else
++    MAX_PODS=$configured
++  fi
++  rm -f "$override"
+ }
+ 
+ # system-reserved/kube-reserved is required if we want to set cpu-manager-policy to static
+@@ -846,7 +887,7 @@ command_post_drain() {
+   wait_repo
+   detect_repo
+ 
+-  # update max-pods to 200
++  # reconcile max-pods (preserve a configured value, else the default)
+   set_max_pods
+   set_reserved_resource
+   set_rke2_device_permissions
+@@ -888,7 +929,7 @@ command_single_node_upgrade() {
+   # wait all fleet bundles in limited time
+   wait_for_fleet_bundles
+ 
+-  # update max-pods to 200
++  # reconcile max-pods (preserve a configured value, else the default)
+   set_max_pods
+   set_reserved_resource
+   set_rke2_device_permissions
 diff --git a/pkg/installer/config/config.go b/pkg/installer/config/config.go
-index c3a7a8f0..3bafec1b 100644
+index c3a7a8f0..65ef4291 100644
 --- a/pkg/installer/config/config.go
 +++ b/pkg/installer/config/config.go
-@@ -36,7 +36,22 @@ const (
+@@ -36,7 +36,24 @@ const (
  	SingleDiskMinSizeGiB   uint64 = 250
  	MultipleDiskMinSizeGiB uint64 = 180
  	HardMinDataDiskSizeGiB uint64 = 50
 -	MaxPods                       = 200
 +	MaxPods                       = 200 // default kubelet max-pods per node
 +
-+	// Experimental (private prototype): configurable per-node pod CIDR prefix and
-+	// kubelet max-pods. The defaults below preserve upstream behaviour whenever the
-+	// new options are omitted.
++	// Bounds for the configurable per-node pod CIDR prefix. Defaults preserve the
++	// current upstream behaviour (/24) whenever the option is omitted.
 +	DefaultNodeCIDRMaskSize = 24
 +	MinNodeCIDRMaskSize     = 21
 +	MaxNodeCIDRMaskSize     = 24
-+	// MaxPodsCeiling is a PROTOTYPE ceiling, not a supported or benchmarked density.
++	// MaxPodsCeiling is an intentionally conservative upper bound for max_pods.
++	// Densities beyond the Kubernetes default have not been benchmarked for
++	// Harvester, so raising this should follow benchmarking rather than precede it.
 +	MaxPodsCeiling = 1000
-+	// podCIDRAddressReserve is a conservative per-node address reservation used only
-+	// for capacity validation (host-local/Flannel reserve network, broadcast, gateway
-+	// and slack). Proposed policy, not an upstream requirement.
++	// podCIDRAddressReserve is a conservative per-node address reservation used for
++	// capacity validation. The Canal/host-local IPAM reserves the network, broadcast
++	// and gateway addresses; the remainder is slack. It is intentionally generous so
++	// validation never over-promises addressable pods.
 +	podCIDRAddressReserve = 16
 +	// defaultClusterPodCIDR mirrors the value rendered when cluster_pod_cidr is unset.
 +	defaultClusterPodCIDR = "10.52.0.0/16"
  )
  
  // refer: https://github.com/harvester/harvester/blob/master/pkg/settings/settings.go
-@@ -166,6 +181,12 @@ type Install struct {
+@@ -166,6 +183,12 @@ type Install struct {
  	ClusterDNS         string `json:"clusterDns,omitempty"`
  	ClusterPodCIDR     string `json:"clusterPodCidr,omitempty"`
  	ClusterServiceCIDR string `json:"clusterServiceCidr,omitempty"`
@@ -72,7 +395,7 @@ index c3a7a8f0..3bafec1b 100644
  
  	ForceEFI      bool     `json:"forceEfi,omitempty"`
  	Device        string   `json:"device,omitempty"`
-@@ -390,7 +411,7 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
+@@ -390,7 +413,7 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
  	}
  
  	var args = []string{
@@ -81,7 +404,7 @@ index c3a7a8f0..3bafec1b 100644
  	}
  
  	if len(labelStrs) > 0 {
-@@ -408,12 +429,101 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
+@@ -408,12 +431,96 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
  
  // make system:kube cpu reservation ration 2:3
  func (c *HarvesterConfig) GetSystemReserved() string {
@@ -113,36 +436,42 @@ index c3a7a8f0..3bafec1b 100644
 +	return c.NodeCIDRMaskSize
 +}
 +
-+// ValidateClusterNetworking validates the experimental per-node pod CIDR prefix
-+// (node_cidr_mask_size) and kubelet max_pods against the cluster pod CIDR pool.
-+// Omitted values (0) map to the upstream defaults and are always accepted.
-+//
-+// The capacity check uses a CONSERVATIVE address reservation and is a validation
-+// policy for this prototype, not a benchmarked or supported pod density.
++// ValidateNodeCIDRMaskSize accepts zero for the default controller-manager prefix.
++func ValidateNodeCIDRMaskSize(mask int) error {
++	if mask != 0 && (mask < MinNodeCIDRMaskSize || mask > MaxNodeCIDRMaskSize) {
++		return fmt.Errorf("node_cidr_mask_size must be between %d and %d", MinNodeCIDRMaskSize, MaxNodeCIDRMaskSize)
++	}
++	return nil
++}
++
++// ValidateClusterNetworking checks the local IPv4 address budget, not the live cluster.
 +func (c *HarvesterConfig) ValidateClusterNetworking() error {
 +	if c.MaxPods != 0 {
 +		if c.MaxPods < 0 {
 +			return fmt.Errorf("max_pods must be a positive integer, got %d", c.MaxPods)
 +		}
 +		if c.MaxPods > MaxPodsCeiling {
-+			return fmt.Errorf("max_pods %d exceeds the prototype ceiling of %d (an experimental limit, not a supported pod density)", c.MaxPods, MaxPodsCeiling)
++			return fmt.Errorf("max_pods %d exceeds the maximum allowed value of %d", c.MaxPods, MaxPodsCeiling)
 +		}
 +	}
 +
-+	if c.NodeCIDRMaskSize != 0 {
-+		if c.NodeCIDRMaskSize < MinNodeCIDRMaskSize || c.NodeCIDRMaskSize > MaxNodeCIDRMaskSize {
-+			return fmt.Errorf("node_cidr_mask_size %d is outside the supported range /%d../%d", c.NodeCIDRMaskSize, MinNodeCIDRMaskSize, MaxNodeCIDRMaskSize)
-+		}
++	if err := ValidateNodeCIDRMaskSize(c.NodeCIDRMaskSize); err != nil {
++		return err
 +	}
 +
 +	podCIDR := c.ClusterPodCIDR
-+	if strings.TrimSpace(podCIDR) == "" {
++	if podCIDR == "" {
 +		podCIDR = defaultClusterPodCIDR
 +	}
-+	clusterPrefix, ok := clusterPodPrefix(podCIDR)
-+	if !ok {
-+		// Malformed cluster pod CIDR is reported by the existing CIDR validation;
-+		// skip the capacity maths here rather than double-reporting.
++	_, pool, err := net.ParseCIDR(podCIDR)
++	if err != nil {
++		return fmt.Errorf("invalid cluster_pod_cidr: %w", err)
++	}
++	clusterPrefix, bits := pool.Mask.Size()
++	if bits != 32 {
++		if c.NodeCIDRMaskSize != 0 || c.MaxPods != 0 {
++			return fmt.Errorf("pod density options require an IPv4 cluster_pod_cidr")
++		}
 +		return nil
 +	}
 +
@@ -155,27 +484,16 @@ index c3a7a8f0..3bafec1b 100644
 +
 +	capacity := (1 << (32 - mask)) - podCIDRAddressReserve
 +	if pods > capacity {
-+		return fmt.Errorf("%d pods per node exceeds the conservative capacity of a /%d node subnet (%d addresses); choose a larger per-node prefix (e.g. /%d) or reduce max_pods", pods, mask, capacity, smallestRecommendedMask(pods))
++		return fmt.Errorf("%d pods per node exceeds the capacity of a /%d node subnet (%d addresses); use a larger subnet (e.g. /%d) or reduce max_pods", pods, mask, capacity, suggestedNodeCIDRMaskSize(pods))
 +	}
 +
 +	return nil
 +}
 +
-+// clusterPodPrefix returns the prefix length of an IPv4 CIDR, or ok=false when it
-+// cannot be parsed.
-+func clusterPodPrefix(cidr string) (int, bool) {
-+	_, ipnet, err := net.ParseCIDR(strings.TrimSpace(cidr))
-+	if err != nil {
-+		return 0, false
-+	}
-+	ones, _ := ipnet.Mask.Size()
-+	return ones, true
-+}
-+
-+// smallestRecommendedMask returns the largest (most specific) supported per-node
-+// prefix whose conservative capacity can still hold pods, so the suggestion does
-+// not over-allocate address space.
-+func smallestRecommendedMask(pods int) int {
++// suggestedNodeCIDRMaskSize returns the most specific allowed per-node prefix
++// whose capacity can still hold the requested number of pods, so the error hint
++// does not over-allocate address space.
++func suggestedNodeCIDRMaskSize(pods int) int {
 +	for mask := MaxNodeCIDRMaskSize; mask >= MinNodeCIDRMaskSize; mask-- {
 +		if (1<<(32-mask))-podCIDRAddressReserve >= pods {
 +			return mask
@@ -187,10 +505,10 @@ index c3a7a8f0..3bafec1b 100644
  func (c HarvesterConfig) ShouldCreateDataPartitionOnOsDisk() bool {
 diff --git a/pkg/installer/config/pod_density_test.go b/pkg/installer/config/pod_density_test.go
 new file mode 100644
-index 00000000..2fbd3fc1
+index 00000000..de0c66fb
 --- /dev/null
 +++ b/pkg/installer/config/pod_density_test.go
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,119 @@
 +package config
 +
 +import (
@@ -248,6 +566,13 @@ index 00000000..2fbd3fc1
 +		{"mask too large reject", "10.52.0.0/16", 25, 500, true},
 +		{"non-/16 pool /20 mask /22 ok", "10.52.0.0/20", 22, 500, false},
 +		{"mask shorter than pool reject", "10.52.0.0/22", 21, 500, true},
++		{"ipv6 with IPv4 options", "2001:db8::/64", 22, 500, true},
++		{"ipv6 without options", "2001:db8::/64", 0, 0, false},
++		{"malformed pool", "invalid", 22, 500, true},
++		{"/23 exact capacity", "", 23, 496, false},
++		{"/23 overflow", "", 23, 497, true},
++		{"/22 ceiling", "", 22, 1000, false},
++		{"/22 above ceiling", "", 22, 1001, true},
 +	}
 +
 +	for _, tc := range tests {
@@ -267,15 +592,67 @@ index 00000000..2fbd3fc1
 +	}
 +}
 +
-+func TestSmallestRecommendedMask(t *testing.T) {
-+	// conservative capacity: /24=240, /23=496, /22=1008, /21=2032
-+	assert.Equal(t, 24, smallestRecommendedMask(200))
-+	assert.Equal(t, 23, smallestRecommendedMask(496))  // fits /23 exactly
-+	assert.Equal(t, 22, smallestRecommendedMask(500))  // 500 > 496 -> /22
-+	assert.Equal(t, 22, smallestRecommendedMask(600))
-+	assert.Equal(t, 22, smallestRecommendedMask(1000)) // /22 (1008) already fits 1000
-+	assert.Equal(t, 21, smallestRecommendedMask(1500)) // >1008 -> /21
++func TestPodDensityRendering(t *testing.T) {
++	c := NewHarvesterConfig()
++	for _, name := range []string{"rke2-90-harvester-agent.yaml", "rke2-90-harvester-server.yaml", "rancherd-10-harvester.yaml"} {
++		t.Run(name, func(t *testing.T) {
++			c.NodeCIDRMaskSize, c.MaxPods = 0, 0
++			defaults, err := render(name, c)
++			require.NoError(t, err)
++			assert.NotContains(t, defaults, "nodeCIDRMaskSize:")
++			assert.NotContains(t, defaults, "node-cidr-mask-size-ipv4=")
++			c.NodeCIDRMaskSize, c.MaxPods = 22, 500
++			configured, err := render(name, c)
++			require.NoError(t, err)
++			if name == "rancherd-10-harvester.yaml" {
++				assert.Contains(t, configured, "promote:\n        nodeCIDRMaskSize: 22")
++				return
++			}
++			assert.Contains(t, defaults, "max-pods=200")
++			assert.Contains(t, configured, "max-pods=500")
++			if name == "rke2-90-harvester-server.yaml" {
++				assert.Contains(t, configured, "node-cidr-mask-size-ipv4=22")
++			} else {
++				assert.NotContains(t, configured, "node-cidr-mask-size-ipv4=")
++			}
++		})
++	}
 +}
++
++func TestSuggestedNodeCIDRMaskSize(t *testing.T) {
++	// capacity with the 16-address reserve: /24=240, /23=496, /22=1008, /21=2032
++	assert.Equal(t, 24, suggestedNodeCIDRMaskSize(200))
++	assert.Equal(t, 23, suggestedNodeCIDRMaskSize(496)) // fits /23 exactly
++	assert.Equal(t, 22, suggestedNodeCIDRMaskSize(500)) // 500 > 496 -> /22
++	assert.Equal(t, 22, suggestedNodeCIDRMaskSize(600))
++	assert.Equal(t, 22, suggestedNodeCIDRMaskSize(1000)) // /22 (1008) already fits 1000
++	assert.Equal(t, 21, suggestedNodeCIDRMaskSize(1500)) // >1008 -> /21
++}
+diff --git a/pkg/installer/config/templates/rancherd-10-harvester.yaml b/pkg/installer/config/templates/rancherd-10-harvester.yaml
+index 4e6f699b..b053e9ad 100644
+--- a/pkg/installer/config/templates/rancherd-10-harvester.yaml
++++ b/pkg/installer/config/templates/rancherd-10-harvester.yaml
+@@ -191,6 +191,9 @@ resources:
+       kube-vip-cloud-provider:
+         enabled: true
+       promote:
++        {{- if .NodeCIDRMaskSize }}
++        nodeCIDRMaskSize: {{ .NodeCIDRMaskSize }}
++        {{- end }}
+         clusterPodCIDR: {{ or .ClusterPodCIDR "10.52.0.0/16" }}
+         clusterServiceCIDR: {{ or .ClusterServiceCIDR "10.53.0.0/16" }}
+         clusterDNS: {{ or .ClusterDNS "10.53.0.10" }}
+diff --git a/pkg/installer/config/templates/rke2-90-harvester-agent.yaml b/pkg/installer/config/templates/rke2-90-harvester-agent.yaml
+index 60dcc1cc..77d7123c 100644
+--- a/pkg/installer/config/templates/rke2-90-harvester-agent.yaml
++++ b/pkg/installer/config/templates/rke2-90-harvester-agent.yaml
+@@ -1,3 +1,6 @@
++{{- if .MaxPods }}
++# harvester: explicit max_pods
++{{- end }}
+ {{- with $args :=  .GetKubeletArgs }}
+ kubelet-arg:
+ {{- range $arg := $args }}
 diff --git a/pkg/installer/config/templates/rke2-90-harvester-server.yaml b/pkg/installer/config/templates/rke2-90-harvester-server.yaml
 index 2fe99442..395bac54 100644
 --- a/pkg/installer/config/templates/rke2-90-harvester-server.yaml
@@ -292,10 +669,10 @@ index 2fe99442..395bac54 100644
    - {{ .Vip }}
  {{if .SANS -}}
 diff --git a/pkg/installer/console/constant.go b/pkg/installer/console/constant.go
-index 48755f4c..27aa1004 100644
+index 48755f4c..dd350da4 100644
 --- a/pkg/installer/console/constant.go
 +++ b/pkg/installer/console/constant.go
-@@ -83,13 +83,17 @@ const (
+@@ -83,13 +83,18 @@ const (
  	clusterPodCIDRLabel          = "Pod CIDR"
  	clusterServiceCIDRLabel      = "Service CIDR"
  	clusterDNSLabel              = "Cluster DNS IP"
@@ -310,15 +687,41 @@ index 48755f4c..27aa1004 100644
  	clusterNetworkDNSNotePanel   = "clusterNetworkDNSNotePanel"
  	clusterNetworkValidatorPanel = "clusterNetworkValidatorPanel"
 -	clusterNetworkNote           = "Note: Leave blank to use the default pod CIDR 10.52.0.0/16, service CIDR 10.53.0.0/16 and cluster DNS 10.53.0.10. If the service CIDR is changed, the DNS IP must be updated to be within the service CIDR."
-+	clusterNetworkNote           = "Note: Leave blank to use the default pod CIDR 10.52.0.0/16, service CIDR 10.53.0.0/16 and cluster DNS 10.53.0.10. If the service CIDR is changed, the DNS IP must be updated to be within the service CIDR. The per-node Pod CIDR prefix (default /24) and max pods per node (default 200) control pod density: a /22 is recommended for 500-600 pods."
++	clusterNetworkNote           = "Defaults: pods 10.52.0.0/16, services 10.53.0.0/16, DNS 10.53.0.10 (must be in service CIDR), node prefix 24, max pods 200. For 500 pods enter 22."
++	clusterJoinDensityNote       = "Enter the existing cluster's node prefix (default 24) for local validation only. Max pods defaults to 200. For a /22 cluster and 500 pods enter 22 and 500."
  
  	clusterTokenCreateNote = "Note: The token is used for adding nodes to the cluster"
  	clusterTokenJoinNote   = "Note: Input the token of the existing cluster"
 diff --git a/pkg/installer/console/install_panels.go b/pkg/installer/console/install_panels.go
-index 4021441c..0e6ce459 100644
+index 4021441c..9faee22b 100644
 --- a/pkg/installer/console/install_panels.go
 +++ b/pkg/installer/console/install_panels.go
-@@ -1979,6 +1979,8 @@ func showClusterNetworkPage(c *Console) error {
+@@ -1351,7 +1351,7 @@ func addHostnamePanel(c *Console) error {
+ 
+ 	prev := func(_ *gocui.Gui, _ *gocui.View) error {
+ 		c.CloseElements(hostnamePanel, hostnameValidatorPanel)
+-		if c.config.Install.Mode == config.ModeCreate {
++		if c.config.Install.Mode == config.ModeCreate || c.config.Install.Mode == config.ModeJoin {
+ 			return showClusterNetworkPage(c)
+ 		}
+ 		return showNetworkPage(c)
+@@ -1632,7 +1632,7 @@ func addNetworkPanel(c *Console) error {
+ 				spinner.Stop(false, "")
+ 				g.Update(func(_ *gocui.Gui) error {
+ 					closeThisPage()
+-					if c.config.Install.Mode == config.ModeCreate {
++					if c.config.Install.Mode == config.ModeCreate || c.config.Install.Mode == config.ModeJoin {
+ 						return showClusterNetworkPage(c)
+ 					}
+ 					return showHostnamePage(c)
+@@ -1975,10 +1975,15 @@ func addNetworkPanel(c *Console) error {
+ }
+ 
+ func showClusterNetworkPage(c *Console) error {
++	if c.config.Install.Mode == config.ModeJoin {
++		return showNext(c, clusterMaxPodsPanel, clusterNetworkNotePanel, clusterNetworkValidatorPanel, clusterNodeCIDRMaskPanel)
++	}
+ 	return showNext(
  		c,
  		clusterServiceCIDRPanel,
  		clusterDNSPanel,
@@ -327,7 +730,7 @@ index 4021441c..0e6ce459 100644
  		clusterNetworkNotePanel,
  		clusterNetworkValidatorPanel,
  		clusterPodCIDRPanel)
-@@ -1991,6 +1993,8 @@ func addClusterNetworkPanel(c *Console) error {
+@@ -1991,6 +1996,8 @@ func addClusterNetworkPanel(c *Console) error {
  			clusterPodCIDRPanel,
  			clusterServiceCIDRPanel,
  			clusterDNSPanel,
@@ -336,7 +739,7 @@ index 4021441c..0e6ce459 100644
  			clusterNetworkNotePanel,
  			clusterNetworkValidatorPanel)
  	}
-@@ -2069,6 +2073,40 @@ func addClusterNetworkPanel(c *Console) error {
+@@ -2069,6 +2076,48 @@ func addClusterNetworkPanel(c *Console) error {
  		return nil
  	}
  
@@ -351,8 +754,15 @@ index 4021441c..0e6ce459 100644
 +	}
 +	nodeCIDRMaskInput.PreShow = func() error {
 +		c.Cursor = true
++		nodeCIDRMaskInput.Value = ""
 +		if c.config.NodeCIDRMaskSize != 0 {
 +			nodeCIDRMaskInput.Value = strconv.Itoa(c.config.NodeCIDRMaskSize)
++		}
++		if c.config.Install.Mode == config.ModeJoin {
++			if err := c.setContentByName(titlePanel, "Configure pod capacity"); err != nil {
++				return err
++			}
++			return c.setContentByName(clusterNetworkNotePanel, clusterJoinDensityNote)
 +		}
 +		return nil
 +	}
@@ -368,6 +778,7 @@ index 4021441c..0e6ce459 100644
 +	}
 +	maxPodsInput.PreShow = func() error {
 +		c.Cursor = true
++		maxPodsInput.Value = ""
 +		if c.config.MaxPods != 0 {
 +			maxPodsInput.Value = strconv.Itoa(c.config.MaxPods)
 +		}
@@ -377,44 +788,26 @@ index 4021441c..0e6ce459 100644
  	// define inputs validators
  	validateCIDR := func(cidr string) error {
  		cidr = strings.TrimSpace(cidr)
-@@ -2109,6 +2147,36 @@ func addClusterNetworkPanel(c *Console) error {
+@@ -2109,6 +2158,18 @@ func addClusterNetworkPanel(c *Console) error {
  		return nil
  	}
  
-+	validateNodeCIDRMask := func(s string) error {
++	parseDensityInput := func(s string) (int, error) {
 +		s = strings.TrimSpace(s)
 +		if s == "" {
-+			return nil
++			return 0, nil
 +		}
 +		n, err := strconv.Atoi(s)
 +		if err != nil {
-+			return fmt.Errorf("must be a number (e.g. 22 for /22)")
++			return 0, fmt.Errorf("enter a whole number or leave blank")
 +		}
-+		if n < config.MinNodeCIDRMaskSize || n > config.MaxNodeCIDRMaskSize {
-+			return fmt.Errorf("must be one of /24, /23, /22, /21")
-+		}
-+		return nil
-+	}
-+
-+	validateMaxPods := func(s string) error {
-+		s = strings.TrimSpace(s)
-+		if s == "" {
-+			return nil
-+		}
-+		n, err := strconv.Atoi(s)
-+		if err != nil || n <= 0 {
-+			return fmt.Errorf("must be a positive integer")
-+		}
-+		if n > config.MaxPodsCeiling {
-+			return fmt.Errorf("must not exceed %d (prototype ceiling)", config.MaxPodsCeiling)
-+		}
-+		return nil
++		return n, nil
 +	}
 +
  	// define input confirm actions
  	podCIDRConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
  		podCIDR, err := podCIDRInput.GetData()
-@@ -2166,6 +2234,50 @@ func addClusterNetworkPanel(c *Console) error {
+@@ -2166,6 +2227,45 @@ func addClusterNetworkPanel(c *Console) error {
  		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
  			return err
  		}
@@ -426,15 +819,14 @@ index 4021441c..0e6ce459 100644
 +		if err != nil {
 +			return err
 +		}
-+		if err = validateNodeCIDRMask(raw); err != nil {
++		n, err := parseDensityInput(raw)
++		if err == nil {
++			err = config.ValidateNodeCIDRMaskSize(n)
++		}
++		if err != nil {
 +			return c.setContentByName(clusterNetworkValidatorPanel, fmt.Sprintf("Invalid per-node prefix: %s", err))
 +		}
-+		if strings.TrimSpace(raw) == "" {
-+			c.config.NodeCIDRMaskSize = 0
-+		} else {
-+			n, _ := strconv.Atoi(strings.TrimSpace(raw))
-+			c.config.NodeCIDRMaskSize = n
-+		}
++		c.config.NodeCIDRMaskSize = n
 +		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
 +			return err
 +		}
@@ -446,15 +838,11 @@ index 4021441c..0e6ce459 100644
 +		if err != nil {
 +			return err
 +		}
-+		if err = validateMaxPods(raw); err != nil {
++		n, err := parseDensityInput(raw)
++		if err != nil {
 +			return c.setContentByName(clusterNetworkValidatorPanel, fmt.Sprintf("Invalid max pods: %s", err))
 +		}
-+		if strings.TrimSpace(raw) == "" {
-+			c.config.MaxPods = 0
-+		} else {
-+			n, _ := strconv.Atoi(strings.TrimSpace(raw))
-+			c.config.MaxPods = n
-+		}
++		c.config.MaxPods = n
 +		// cross-field capacity + consistency validation against the pod CIDR pool
 +		if err = c.config.ValidateClusterNetworking(); err != nil {
 +			return c.setContentByName(clusterNetworkValidatorPanel, err.Error())
@@ -465,13 +853,16 @@ index 4021441c..0e6ce459 100644
  		return nextPage()
  	}
  
-@@ -2201,6 +2313,28 @@ func addClusterNetworkPanel(c *Console) error {
+@@ -2201,6 +2301,31 @@ func addClusterNetworkPanel(c *Console) error {
  	setLocation(dnsInput, 3)
  	c.AddElement(clusterDNSPanel, dnsInput)
  
 +	nodeCIDRMaskInput.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
 +		gocui.KeyEsc: prevPage,
 +		gocui.KeyArrowUp: func(_ *gocui.Gui, _ *gocui.View) error {
++			if c.config.Install.Mode == config.ModeJoin {
++				return prevPage(nil, nil)
++			}
 +			return showNext(c, clusterDNSPanel)
 +		},
 +		gocui.KeyArrowDown: nodeCIDRMaskConfirm,
@@ -495,7 +886,7 @@ index 4021441c..0e6ce459 100644
  	notePanel := widgets.NewPanel(c.Gui, clusterNetworkNotePanel)
  	notePanel.Focus = false
 diff --git a/pkg/installer/console/validator.go b/pkg/installer/console/validator.go
-index ec64c540..44f010ef 100644
+index ec64c540..ddc9182d 100644
 --- a/pkg/installer/console/validator.go
 +++ b/pkg/installer/console/validator.go
 @@ -410,6 +410,14 @@ func (v ConfigValidator) Validate(cfg *config.HarvesterConfig) error {
@@ -503,8 +894,8 @@ index ec64c540..44f010ef 100644
  	}
  
 +	if cfg.Install.Mode == config.ModeCreate || cfg.Install.Mode == config.ModeJoin {
-+		// Experimental per-node pod CIDR prefix + max-pods. Omitted values are
-+		// accepted (defaults); invalid or capacity-exceeding values are rejected.
++		// Per-node pod CIDR prefix + max-pods: omitted values fall back to defaults;
++		// invalid or capacity-exceeding values are rejected.
 +		if err := cfg.ValidateClusterNetworking(); err != nil {
 +			return err
 +		}
@@ -513,6 +904,31 @@ index ec64c540..44f010ef 100644
  	if _, err := cfg.GetKubeletArgs(); err != nil {
  		return err
  	}
+diff --git a/scripts/test-pod-density.sh b/scripts/test-pod-density.sh
+new file mode 100755
+index 00000000..8a45df99
+--- /dev/null
++++ b/scripts/test-pod-density.sh
+@@ -0,0 +1,19 @@
++#!/usr/bin/env bash
++# Run from a source checkout with the project build image's Go, Helm, yq and jq.
++set -euo pipefail
++cd "$(dirname "$0")/.."
++go test ./pkg/installer/config -run 'TestPodDensity|TestValidateClusterNetworking|TestEffectiveMaxPods|TestGetKubeletArgsUsesEffective|TestSuggestedNodeCIDR|TestHarvesterReservedResources|TestCalculateCPUReserved'
++bash package/upgrade/tests/test_detect_max_pods.sh
++for prefix in default 21 22 23 24; do
++  args=()
++  if [[ $prefix != default ]]; then args=(--set "promote.nodeCIDRMaskSize=$prefix"); fi
++  script=$(helm template harvester deploy/charts/harvester --show-only templates/configmap.yaml "${args[@]}" |
++    yq -r '.data."promote.sh" // ""' -)
++  grep -q '90-harvester-server.yaml' <<< "$script"
++  if [[ $prefix == default ]]; then
++    if grep -q 'node-cidr-mask-size-ipv4' <<< "$script"; then exit 1; fi
++  else
++    grep -Fxq "  - \"node-cidr-mask-size-ipv4=$prefix\"" <<< "$script"
++  fi
++done
++echo 'Promotion rendering passed (default and /21 through /24)'
 -- 
 2.54.0 (Apple Git-157)
 

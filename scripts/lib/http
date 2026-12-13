@@ -6,5 +6,11 @@ get_url()
   local save_to=$2
 
   echo "Download ${from} to ${save_to}..."
-  curl -fL --no-progress-meter $from -o $save_to
+  # NOTE (lab build-env fix): curl -o directly into the bundle dir fails with
+  # EACCES inside the --privileged iso-builder container on this host, while a
+  # shell mv/cp into the same path succeeds. Download to a temp file then mv.
+  local tmp
+  tmp="$(mktemp)"
+  curl -fL --no-progress-meter "$from" -o "$tmp"
+  mv -f "$tmp" "$save_to"
 }

@@ -645,6 +645,8 @@ enableGoCoverDir: false
 # their values must match those provided during Harvester installation, and
 # cannot be modified post-installation.
 promote:
+  # Omit the controller-manager override for existing installations.
+  nodeCIDRMaskSize: null
   clusterPodCIDR: 10.52.0.0/16
   clusterServiceCIDR: 10.53.0.0/16
   clusterDNS: 10.53.0.10

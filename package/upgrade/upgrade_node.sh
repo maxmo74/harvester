@@ -6,6 +6,9 @@ source $SCRIPT_DIR/lib.sh
 UPGRADE_TMP_DIR=$HOST_DIR/usr/local/upgrade_tmp
 STATE_DIR=$HOST_DIR/run/initramfs/cos-state
 MAX_PODS=200
+# Upper bound mirrored from the installer (config.MaxPodsCeiling); upgrade never
+# accepts a configured value above this.
+MAX_PODS_CEILING=1000
 
 cleanup_incomplete_state_file() {
   STATE_FILE=${STATE_DIR}/state.yaml
@@ -439,12 +442,50 @@ disable:
 EOF
 }
 
-# host / is mounted under /host in the upgrade pod
+# RKE2 replaces kubelet-arg lists across files. Prefer the installer's list and
+# remove only a known standalone upgrade override (harvester/harvester#5894).
 set_max_pods() {
-cat > /host/etc/rancher/rke2/config.yaml.d/99-max-pods.yaml <<EOF
-kubelet-arg:
-- "max-pods=$MAX_PODS"
-EOF
+  local dir="$HOST_DIR/etc/rancher/rke2/config.yaml.d"
+  local override="$dir/99-max-pods.yaml" configured='' f arg
+  for f in "$dir/90-harvester-agent.yaml" "$dir/90-harvester-server.yaml"; do
+    [ -f "$f" ] || continue
+    arg=$(yq -r '.["kubelet-arg"][]? | select(test("^(--)?max-pods(=|$)"))' "$f") || return 1
+    [ -n "$arg" ] || continue
+    if [[ ! $arg =~ ^(--)?max-pods=([1-9][0-9]{0,3})$ ]] || (( BASH_REMATCH[2] > MAX_PODS_CEILING )); then
+      echo "Invalid or duplicate max-pods in $f" >&2
+      return 1
+    fi
+    if [[ -n $configured && $configured != "${arg##*=}" ]]; then
+      echo "Conflicting max-pods in $dir/90-harvester-{agent,server}.yaml" >&2
+      return 1
+    fi
+    configured=${arg##*=}
+  done
+
+  if [ -e "$override" ]; then
+    # Never overwrite an operator-managed file with additional settings.
+    yq -o=json '.' "$override" | jq -e '. == {"kubelet-arg":["max-pods=200"]} or
+      . == {"kubelet-arg+":["max-pods=200"]}' >/dev/null || {
+      echo "Review custom $override before upgrading" >&2
+      return 1
+    }
+  fi
+
+  if [[ -z $configured ]]; then
+    printf 'kubelet-arg+:\n- "max-pods=%s"\n' "$MAX_PODS" > "$override"
+    return
+  fi
+  # The agent file is installed on every role. Distinguish explicit 110 from
+  # the historical 110 default, without rewriting the installer's files.
+  if [[ $configured == 110 ]] && ! grep -qx '# harvester: explicit max_pods' "$dir/90-harvester-agent.yaml"; then
+    for f in "$dir/90-harvester-agent.yaml" "$dir/90-harvester-server.yaml"; do
+      [ -f "$f" ] || continue
+      yq -i '(.["kubelet-arg"][]? | select(test("^(--)?max-pods=110$"))) = "max-pods=200"' "$f" || return 1
+    done
+  else
+    MAX_PODS=$configured
+  fi
+  rm -f "$override"
 }
 
 # system-reserved/kube-reserved is required if we want to set cpu-manager-policy to static
@@ -846,7 +887,7 @@ command_post_drain() {
   wait_repo
   detect_repo
 
-  # update max-pods to 200
+  # reconcile max-pods (preserve a configured value, else the default)
   set_max_pods
   set_reserved_resource
   set_rke2_device_permissions
@@ -888,7 +929,7 @@ command_single_node_upgrade() {
   # wait all fleet bundles in limited time
   wait_for_fleet_bundles
 
-  # update max-pods to 200
+  # reconcile max-pods (preserve a configured value, else the default)
   set_max_pods
   set_reserved_resource
   set_rke2_device_permissions
