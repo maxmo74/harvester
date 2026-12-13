@@ -1,3 +1,6 @@
+{{- if .MaxPods }}
+# harvester: explicit max_pods
+{{- end }}
 {{- with $args :=  .GetKubeletArgs }}
 kubelet-arg:
 {{- range $arg := $args }}

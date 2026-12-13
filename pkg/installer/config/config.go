@@ -457,13 +457,15 @@ func (c *HarvesterConfig) EffectiveNodeCIDRMaskSize() int {
 	return c.NodeCIDRMaskSize
 }
 
-// ValidateClusterNetworking validates the configurable per-node pod CIDR prefix
-// (node_cidr_mask_size) and kubelet max_pods against the cluster pod CIDR pool.
-// Omitted values (0) map to the upstream defaults and are always accepted.
-//
-// The capacity check uses a conservative per-node address reservation so it never
-// over-promises addressable pods; the density upper bound (MaxPodsCeiling) is a
-// guardrail pending benchmarking, not a benchmarked supported density.
+// ValidateNodeCIDRMaskSize accepts zero for the default controller-manager prefix.
+func ValidateNodeCIDRMaskSize(mask int) error {
+	if mask != 0 && (mask < MinNodeCIDRMaskSize || mask > MaxNodeCIDRMaskSize) {
+		return fmt.Errorf("node_cidr_mask_size must be between %d and %d", MinNodeCIDRMaskSize, MaxNodeCIDRMaskSize)
+	}
+	return nil
+}
+
+// ValidateClusterNetworking checks the local IPv4 address budget, not the live cluster.
 func (c *HarvesterConfig) ValidateClusterNetworking() error {
 	if c.MaxPods != 0 {
 		if c.MaxPods < 0 {
@@ -474,21 +476,23 @@ func (c *HarvesterConfig) ValidateClusterNetworking() error {
 		}
 	}
 
-	if c.NodeCIDRMaskSize != 0 {
-		if c.NodeCIDRMaskSize < MinNodeCIDRMaskSize || c.NodeCIDRMaskSize > MaxNodeCIDRMaskSize {
-			return fmt.Errorf("node_cidr_mask_size %d is outside the allowed range /%d../%d", c.NodeCIDRMaskSize, MinNodeCIDRMaskSize, MaxNodeCIDRMaskSize)
-		}
+	if err := ValidateNodeCIDRMaskSize(c.NodeCIDRMaskSize); err != nil {
+		return err
 	}
 
 	podCIDR := c.ClusterPodCIDR
-	if strings.TrimSpace(podCIDR) == "" {
+	if podCIDR == "" {
 		podCIDR = defaultClusterPodCIDR
 	}
-	clusterPrefix, ok := clusterPodPrefix(podCIDR)
-	if !ok {
-		// Not an IPv4 cluster pod CIDR (or malformed). Malformed CIDRs are rejected
-		// by the existing CIDR validation / RKE2 startup, and IPv6 is out of scope
-		// for this IPv4-only feature; skip the capacity maths rather than double-report.
+	_, pool, err := net.ParseCIDR(podCIDR)
+	if err != nil {
+		return fmt.Errorf("invalid cluster_pod_cidr: %w", err)
+	}
+	clusterPrefix, bits := pool.Mask.Size()
+	if bits != 32 {
+		if c.NodeCIDRMaskSize != 0 || c.MaxPods != 0 {
+			return fmt.Errorf("pod density options require an IPv4 cluster_pod_cidr")
+		}
 		return nil
 	}
 
@@ -501,22 +505,10 @@ func (c *HarvesterConfig) ValidateClusterNetworking() error {
 
 	capacity := (1 << (32 - mask)) - podCIDRAddressReserve
 	if pods > capacity {
-		return fmt.Errorf("%d pods per node exceeds the capacity of a /%d node subnet (%d addresses); choose a larger per-node prefix (e.g. /%d) or reduce max_pods", pods, mask, capacity, suggestedNodeCIDRMaskSize(pods))
+		return fmt.Errorf("%d pods per node exceeds the capacity of a /%d node subnet (%d addresses); use a larger subnet (e.g. /%d) or reduce max_pods", pods, mask, capacity, suggestedNodeCIDRMaskSize(pods))
 	}
 
 	return nil
-}
-
-// clusterPodPrefix returns the prefix length of an IPv4 cluster pod CIDR. ok is
-// false when the CIDR cannot be parsed or is not IPv4, in which case the IPv4
-// per-node capacity check is not applicable.
-func clusterPodPrefix(cidr string) (int, bool) {
-	ip, ipnet, err := net.ParseCIDR(strings.TrimSpace(cidr))
-	if err != nil || ip.To4() == nil {
-		return 0, false
-	}
-	ones, _ := ipnet.Mask.Size()
-	return ones, true
 }
 
 // suggestedNodeCIDRMaskSize returns the most specific allowed per-node prefix

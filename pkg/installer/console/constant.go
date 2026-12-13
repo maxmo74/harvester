@@ -93,7 +93,8 @@ const (
 	clusterNetworkNotePanel      = "clusterNetworkNotePanel"
 	clusterNetworkDNSNotePanel   = "clusterNetworkDNSNotePanel"
 	clusterNetworkValidatorPanel = "clusterNetworkValidatorPanel"
-	clusterNetworkNote           = "Note: Leave blank to use the default pod CIDR 10.52.0.0/16, service CIDR 10.53.0.0/16 and cluster DNS 10.53.0.10. If the service CIDR is changed, the DNS IP must be updated to be within the service CIDR. The per-node Pod CIDR prefix (default /24) and max pods per node (default 200) control pod density: a /22 is recommended for 500-600 pods."
+	clusterNetworkNote           = "Defaults: pods 10.52.0.0/16, services 10.53.0.0/16, DNS 10.53.0.10 (must be in service CIDR), node prefix 24, max pods 200. For 500 pods enter 22."
+	clusterJoinDensityNote       = "Enter the existing cluster's node prefix (default 24) for local validation only. Max pods defaults to 200. For a /22 cluster and 500 pods enter 22 and 500."
 
 	clusterTokenCreateNote = "Note: The token is used for adding nodes to the cluster"
 	clusterTokenJoinNote   = "Note: Input the token of the existing cluster"

@@ -55,7 +55,13 @@ func TestValidateClusterNetworking(t *testing.T) {
 		{"mask too large reject", "10.52.0.0/16", 25, 500, true},
 		{"non-/16 pool /20 mask /22 ok", "10.52.0.0/20", 22, 500, false},
 		{"mask shorter than pool reject", "10.52.0.0/22", 21, 500, true},
-		{"ipv6 pool: ipv4 capacity check skipped", "2001:db8::/64", 22, 500, false},
+		{"ipv6 with IPv4 options", "2001:db8::/64", 22, 500, true},
+		{"ipv6 without options", "2001:db8::/64", 0, 0, false},
+		{"malformed pool", "invalid", 22, 500, true},
+		{"/23 exact capacity", "", 23, 496, false},
+		{"/23 overflow", "", 23, 497, true},
+		{"/22 ceiling", "", 22, 1000, false},
+		{"/22 above ceiling", "", 22, 1001, true},
 	}
 
 	for _, tc := range tests {
@@ -75,11 +81,38 @@ func TestValidateClusterNetworking(t *testing.T) {
 	}
 }
 
+func TestPodDensityRendering(t *testing.T) {
+	c := NewHarvesterConfig()
+	for _, name := range []string{"rke2-90-harvester-agent.yaml", "rke2-90-harvester-server.yaml", "rancherd-10-harvester.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			c.NodeCIDRMaskSize, c.MaxPods = 0, 0
+			defaults, err := render(name, c)
+			require.NoError(t, err)
+			assert.NotContains(t, defaults, "nodeCIDRMaskSize:")
+			assert.NotContains(t, defaults, "node-cidr-mask-size-ipv4=")
+			c.NodeCIDRMaskSize, c.MaxPods = 22, 500
+			configured, err := render(name, c)
+			require.NoError(t, err)
+			if name == "rancherd-10-harvester.yaml" {
+				assert.Contains(t, configured, "promote:\n        nodeCIDRMaskSize: 22")
+				return
+			}
+			assert.Contains(t, defaults, "max-pods=200")
+			assert.Contains(t, configured, "max-pods=500")
+			if name == "rke2-90-harvester-server.yaml" {
+				assert.Contains(t, configured, "node-cidr-mask-size-ipv4=22")
+			} else {
+				assert.NotContains(t, configured, "node-cidr-mask-size-ipv4=")
+			}
+		})
+	}
+}
+
 func TestSuggestedNodeCIDRMaskSize(t *testing.T) {
 	// capacity with the 16-address reserve: /24=240, /23=496, /22=1008, /21=2032
 	assert.Equal(t, 24, suggestedNodeCIDRMaskSize(200))
-	assert.Equal(t, 23, suggestedNodeCIDRMaskSize(496))  // fits /23 exactly
-	assert.Equal(t, 22, suggestedNodeCIDRMaskSize(500))  // 500 > 496 -> /22
+	assert.Equal(t, 23, suggestedNodeCIDRMaskSize(496)) // fits /23 exactly
+	assert.Equal(t, 22, suggestedNodeCIDRMaskSize(500)) // 500 > 496 -> /22
 	assert.Equal(t, 22, suggestedNodeCIDRMaskSize(600))
 	assert.Equal(t, 22, suggestedNodeCIDRMaskSize(1000)) // /22 (1008) already fits 1000
 	assert.Equal(t, 21, suggestedNodeCIDRMaskSize(1500)) // >1008 -> /21

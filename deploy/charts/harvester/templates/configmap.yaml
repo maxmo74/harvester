@@ -82,6 +82,10 @@ data:
     cluster-cidr: {{ .Values.promote.clusterPodCIDR }}
     service-cidr: {{ .Values.promote.clusterServiceCIDR }}
     cluster-dns: {{ .Values.promote.clusterDNS }}
+    {{- with .Values.promote.nodeCIDRMaskSize }}
+    kube-controller-manager-arg:
+      - "node-cidr-mask-size-ipv4={{ . }}"
+    {{- end }}
     tls-san:
       - $VIP
     audit-policy-file: /etc/rancher/rke2/config.yaml.d/92-harvester-kube-audit-policy.yaml
