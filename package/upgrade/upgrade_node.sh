@@ -6,6 +6,9 @@ source $SCRIPT_DIR/lib.sh
 UPGRADE_TMP_DIR=$HOST_DIR/usr/local/upgrade_tmp
 STATE_DIR=$HOST_DIR/run/initramfs/cos-state
 MAX_PODS=200
+# Upper bound mirrored from the installer (config.MaxPodsCeiling); upgrade never
+# accepts a configured value above this.
+MAX_PODS_CEILING=1000
 
 cleanup_incomplete_state_file() {
   STATE_FILE=${STATE_DIR}/state.yaml
@@ -440,8 +443,33 @@ EOF
 }
 
 # host / is mounted under /host in the upgrade pod
+# The installer renders an operator-configured max-pods (install.max_pods) into
+# 90-harvester-{server,agent}.yaml. 99-max-pods.yaml below is parsed after those
+# files and would otherwise reset every node to the default on upgrade (see #5894).
+# Reconcile MAX_PODS: keep a configured value within the supported window, but never
+# downgrade below the current default (so legacy low-density nodes are still raised
+# to it) and never above the ceiling.
+detect_max_pods() {
+  local dir="$HOST_DIR/etc/rancher/rke2/config.yaml.d"
+  local f configured="" v
+  for f in "$dir/90-harvester-server.yaml" "$dir/90-harvester-agent.yaml"; do
+    [ -e "$f" ] || continue
+    v=$(yq -r '.["kubelet-arg"][]?' "$f" 2>/dev/null \
+        | sed -nE 's/.*max-pods=([0-9]+).*/\1/p' | sort -n | tail -1) || true
+    [ -n "$v" ] && configured="$v"
+  done
+  [ -z "$configured" ] && return 0
+  if [ "$configured" -gt "$MAX_PODS_CEILING" ]; then
+    configured="$MAX_PODS_CEILING"
+  fi
+  if [ "$configured" -gt "$MAX_PODS" ]; then
+    MAX_PODS="$configured"
+  fi
+}
+
 set_max_pods() {
-cat > /host/etc/rancher/rke2/config.yaml.d/99-max-pods.yaml <<EOF
+  detect_max_pods
+cat > "$HOST_DIR/etc/rancher/rke2/config.yaml.d/99-max-pods.yaml" <<EOF
 kubelet-arg:
 - "max-pods=$MAX_PODS"
 EOF
@@ -846,7 +874,7 @@ command_post_drain() {
   wait_repo
   detect_repo
 
-  # update max-pods to 200
+  # reconcile max-pods (preserve a configured value, else the default)
   set_max_pods
   set_reserved_resource
   set_rke2_device_permissions
@@ -888,7 +916,7 @@ command_single_node_upgrade() {
   # wait all fleet bundles in limited time
   wait_for_fleet_bundles
 
-  # update max-pods to 200
+  # reconcile max-pods (preserve a configured value, else the default)
   set_max_pods
   set_reserved_resource
   set_rke2_device_permissions
