@@ -82,6 +82,14 @@ data:
     cluster-cidr: {{ .Values.promote.clusterPodCIDR }}
     service-cidr: {{ .Values.promote.clusterServiceCIDR }}
     cluster-dns: {{ .Values.promote.clusterDNS }}
+    {{- $prefix := .Values.promote.nodeCIDRMaskSize }}
+    {{- if ne $prefix nil }}
+    {{- if not (regexMatch "^2[1-4]$" (toString $prefix)) }}
+    {{- fail "promote.nodeCIDRMaskSize must be an IPv4 prefix length from 21 through 24" }}
+    {{- end }}
+    kube-controller-manager-arg:
+      - "node-cidr-mask-size-ipv4={{ $prefix }}"
+    {{- end }}
     tls-san:
       - $VIP
     audit-policy-file: /etc/rancher/rke2/config.yaml.d/92-harvester-kube-audit-policy.yaml

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"runtime"
 	"slices"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"github.com/imdario/mergo"
 	yipSchema "github.com/rancher/yip/pkg/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/harvester/harvester/pkg/installer/util"
 )
 
 const (
@@ -37,7 +40,17 @@ const (
 	SingleDiskMinSizeGiB   uint64 = 250
 	MultipleDiskMinSizeGiB uint64 = 180
 	HardMinDataDiskSizeGiB uint64 = 50
-	MaxPods                       = 200
+	MaxPods                       = 200 // default kubelet max-pods per node
+
+	// Bounds for the configurable per-node pod CIDR prefix. Defaults preserve the
+	// current upstream behaviour (/24) whenever the option is omitted.
+	DefaultNodeCIDRMaskSize = 24
+	MinNodeCIDRMaskSize     = 21
+	MaxNodeCIDRMaskSize     = 24
+	// MaxPodsCeiling is an input bound, not a supported workload density.
+	MaxPodsCeiling = 2000
+	// Planning allowance for IPAM reservations and headroom, not a CNI guarantee.
+	podCIDRAddressReserve = 16
 )
 
 // refer: https://github.com/harvester/harvester/blob/master/pkg/settings/settings.go
@@ -168,6 +181,12 @@ type Install struct {
 	ClusterDNS         string `json:"clusterDns,omitempty"`
 	ClusterPodCIDR     string `json:"clusterPodCidr,omitempty"`
 	ClusterServiceCIDR string `json:"clusterServiceCidr,omitempty"`
+	// NodeCIDRMaskSize is the IPv4 per-node pod CIDR prefix length (e.g. 22 for /22).
+	// 0 means unset and preserves the upstream default (/24). Accepted: 21..24.
+	NodeCIDRMaskSize int `json:"nodeCidrMaskSize,omitempty"`
+	// MaxPods is the kubelet max-pods per node. 0 means unset and preserves the
+	// upstream default (200). Explicit values must be 200..2000 and fit the node subnet.
+	MaxPods int `json:"maxPods,omitempty"`
 
 	// IPFamilies defines the IP stack mode for this node using the same
 	// convention as Kubernetes ipFamilies: ["IPv4"] for single-stack IPv4
@@ -421,7 +440,7 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
 	}
 
 	var args = []string{
-		fmt.Sprintf("max-pods=%d", MaxPods),
+		fmt.Sprintf("max-pods=%d", c.EffectiveMaxPods()),
 	}
 
 	if len(labelStrs) > 0 {
@@ -439,12 +458,193 @@ func (c *HarvesterConfig) GetKubeletArgs() ([]string, error) {
 
 // make system:kube cpu reservation ration 2:3
 func (c *HarvesterConfig) GetSystemReserved() string {
-	return fmt.Sprintf("system-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), MaxPods)*2*2/5)
+	return fmt.Sprintf("system-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), c.EffectiveMaxPods())*2*2/5)
 }
 
 // make system:kube cpu reservation ration 2:3
 func (c *HarvesterConfig) GetKubeReserved() string {
-	return fmt.Sprintf("kube-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), MaxPods)*2*3/5)
+	return fmt.Sprintf("kube-reserved=cpu=%dm", calculateCPUReservedInMilliCPU(runtime.NumCPU(), c.EffectiveMaxPods())*2*3/5)
+}
+
+// EffectiveMaxPods returns the configured kubelet max-pods per node, falling back
+// to the upstream default (200) when the option is omitted.
+func (c *HarvesterConfig) EffectiveMaxPods() int {
+	if c.MaxPods == 0 {
+		return MaxPods
+	}
+	return c.MaxPods
+}
+
+// PodDensityWarning is advisory only, including for unattended installs.
+func (c *HarvesterConfig) PodDensityWarning() string {
+	if c.SkipChecks || (c.Install.Mode != ModeCreate && c.Install.Mode != ModeJoin) {
+		return ""
+	}
+	var notes []string
+	if c.Install.Mode == ModeCreate && (c.NodeCIDRMaskSize != 0 || (c.Install.IsDualStackEnabled() && c.MaxPods != 0)) {
+		pool, v6, err := c.podPools()
+		mask := c.EffectiveNodeCIDRMaskSize()
+		if count := nodeSubnetCount(pool, mask); err == nil && count > 0 {
+			if v6.IsValid() {
+				count = min(count, 1<<(defaultIPv6NodePrefix-v6.Bits()))
+				notes = append(notes, fmt.Sprintf("The pod pools fit %d nodes with IPv4 /%d and IPv6 /%d per node.", count, mask, defaultIPv6NodePrefix))
+			} else {
+				notes = append(notes, fmt.Sprintf("The %s pod pool fits %d /%d node subnets.", pool, count, mask))
+			}
+			if count < 3 {
+				notes = append(notes, "Insufficient subnets for three management nodes.")
+			}
+		}
+	}
+	if c.EffectiveMaxPods() > MaxPods {
+		notes = append(notes, fmt.Sprintf("High pod limit: %d (default %d), %d logical CPUs detected.\nCheck CPU and memory headroom under peak load and pod churn.", c.EffectiveMaxPods(), MaxPods, runtime.NumCPU()))
+	}
+	return strings.Join(notes, "\n")
+}
+
+// EffectiveNodeCIDRMaskSize returns the configured IPv4 per-node pod CIDR prefix
+// length, falling back to the upstream default (/24) when the option is omitted.
+func (c *HarvesterConfig) EffectiveNodeCIDRMaskSize() int {
+	if c.NodeCIDRMaskSize == 0 {
+		return DefaultNodeCIDRMaskSize
+	}
+	return c.NodeCIDRMaskSize
+}
+
+// ValidateNodeCIDRMaskSize accepts zero for the default controller-manager prefix.
+func ValidateNodeCIDRMaskSize(mask int) error {
+	if mask != 0 && (mask < MinNodeCIDRMaskSize || mask > MaxNodeCIDRMaskSize) {
+		return fmt.Errorf("node_cidr_mask_size must be between %d and %d", MinNodeCIDRMaskSize, MaxNodeCIDRMaskSize)
+	}
+	return nil
+}
+
+// Kubernetes nodeipam uses /64 by default for IPv6 and limits its CIDRSet
+// bitmap to a 16-bit difference between cluster and node prefix lengths.
+const defaultIPv6NodePrefix = 64
+
+// Use the same network defaults in validation, bootstrap and promotion. Keep
+// the existing template fallbacks for configurations without density options.
+func (c *HarvesterConfig) networkValue(value, single, dual string) string {
+	if value != "" {
+		return value
+	}
+	if (c.NodeCIDRMaskSize != 0 || c.MaxPods != 0) && c.Install.IsDualStackEnabled() {
+		return dual
+	}
+	return single
+}
+
+func (c *HarvesterConfig) EffectivePodCIDR() string {
+	return c.networkValue(c.ClusterPodCIDR, DefaultPodCIDR, DefaultDualStackPodCIDR)
+}
+
+func (c *HarvesterConfig) EffectiveServiceCIDR() string {
+	return c.networkValue(c.ClusterServiceCIDR, DefaultServiceCIDR, DefaultDualStackServiceCIDR)
+}
+
+func (c *HarvesterConfig) EffectiveClusterDNS() string {
+	return c.networkValue(c.ClusterDNS, DefaultClusterDNS, DefaultDualStackClusterDNS)
+}
+
+// podPools reads the existing pools. Only the IPv4 node prefix is configurable.
+func (c *HarvesterConfig) podPools() (v4, v6 netip.Prefix, err error) {
+	families := c.Install.IPFamilies
+	if len(families) > 0 && !slices.Equal(families, []string{IPFamilyIPv4}) &&
+		!slices.Equal(families, []string{IPFamilyIPv4, IPFamilyIPv6}) {
+		return v4, v6, fmt.Errorf("pod density requires IPv4 or IPv4-first dual-stack")
+	}
+	cidr := c.EffectivePodCIDR()
+	if err := util.ValidateCIDR(cidr); err != nil {
+		return v4, v6, err
+	}
+	if err := util.ValidateCIDRMatchesIPFamilies(cidr, c.Install.IsDualStackEnabled()); err != nil {
+		return v4, v6, err
+	}
+	first, second, dual := strings.Cut(cidr, ",")
+	v4, err = netip.ParsePrefix(strings.TrimSpace(first))
+	if err != nil || !dual {
+		return v4, v6, err
+	}
+	v6, err = netip.ParsePrefix(strings.TrimSpace(second))
+	if err != nil || v6.Addr().Is4In6() || v6.Bits() < defaultIPv6NodePrefix-16 || v6.Bits() > defaultIPv6NodePrefix {
+		return v4, v6, fmt.Errorf("IPv6 pod pool must be /48 through /64 for Kubernetes /64 node subnets")
+	}
+	return v4, v6, nil
+}
+
+func (c *HarvesterConfig) validateClusterServices() error {
+	services, dns := c.EffectiveServiceCIDR(), c.EffectiveClusterDNS()
+	if err := util.ValidateCIDR(services); err != nil {
+		return err
+	}
+	if err := util.ValidateCIDRMatchesIPFamilies(services, c.Install.IsDualStackEnabled()); err != nil {
+		return err
+	}
+	if err := util.ValidateCIDRConsistency(c.EffectivePodCIDR(), services); err != nil {
+		return err
+	}
+	return util.ValidateDNSIP(dns, services)
+}
+
+// nodeSubnetCount counts equal-sized node subnets inside an unchanged IPv4 pool.
+func nodeSubnetCount(pool netip.Prefix, mask int) int {
+	if !pool.Addr().Is4() || mask < pool.Bits() || mask < MinNodeCIDRMaskSize || mask > MaxNodeCIDRMaskSize {
+		return 0
+	}
+	return 1 << (mask - pool.Bits())
+}
+
+// nodePodCapacity takes a validated prefix length, not a cluster CIDR.
+func nodePodCapacity(mask int) int {
+	return min(MaxPodsCeiling, (1<<(32-mask))-podCIDRAddressReserve)
+}
+
+// ValidateClusterNetworking checks local inputs. On join, only the existing
+// cluster's controller managers allocate subnets; this is not a prefix change.
+func (c *HarvesterConfig) ValidateClusterNetworking() error {
+	if c.MaxPods == 0 && c.NodeCIDRMaskSize == 0 {
+		return nil // Leave upstream IPv4 and dual-stack validation unchanged.
+	}
+	if c.MaxPods != 0 && (c.MaxPods < MaxPods || c.MaxPods > MaxPodsCeiling) {
+		return fmt.Errorf("max_pods must be between %d and %d", MaxPods, MaxPodsCeiling)
+	}
+	if err := ValidateNodeCIDRMaskSize(c.NodeCIDRMaskSize); err != nil {
+		return err
+	}
+	pool, _, err := c.podPools()
+	if err != nil {
+		return err
+	}
+	if c.Install.Mode != ModeJoin {
+		if err := c.validateClusterServices(); err != nil {
+			return err
+		}
+	}
+	mask, pods := c.EffectiveNodeCIDRMaskSize(), c.EffectiveMaxPods()
+	if nodeSubnetCount(pool, mask) == 0 {
+		return fmt.Errorf("node subnet /%d does not fit in cluster pod CIDR %s", mask, pool)
+	}
+	if capacity := nodePodCapacity(mask); pods > capacity {
+		hint := "reduce max_pods"
+		if suggested := suggestedNodeCIDRMaskSize(pods); c.Install.Mode != ModeJoin && suggested >= pool.Bits() {
+			hint = fmt.Sprintf("use a /%d node subnet or %s", suggested, hint)
+		}
+		return fmt.Errorf("max_pods %d exceeds the /%d budget of %d; %s", pods, mask, capacity, hint)
+	}
+	return nil
+}
+
+// suggestedNodeCIDRMaskSize returns the most specific allowed per-node prefix
+// whose capacity can still hold the requested number of pods, so the error hint
+// does not over-allocate address space.
+func suggestedNodeCIDRMaskSize(pods int) int {
+	for mask := MaxNodeCIDRMaskSize; mask >= MinNodeCIDRMaskSize; mask-- {
+		if nodePodCapacity(mask) >= pods {
+			return mask
+		}
+	}
+	return MinNodeCIDRMaskSize
 }
 
 func (c HarvesterConfig) ShouldCreateDataPartitionOnOsDisk() bool {

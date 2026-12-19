@@ -1631,8 +1631,8 @@ func addHostnamePanel(c *Console) error {
 
 	prev := func(_ *gocui.Gui, _ *gocui.View) error {
 		c.CloseElements(hostnamePanel, hostnameValidatorPanel)
-		if c.config.Install.Mode == config.ModeCreate {
-			return showClusterNetworkPage(c)
+		if showPodDensity(c) {
+			return showPodDensityPage(c)
 		}
 		return showNetworkPage(c)
 	}
@@ -1937,6 +1937,9 @@ func addNetworkPanel(c *Console) error {
 					closeThisPage()
 					if c.config.Install.Mode == config.ModeCreate {
 						return showClusterNetworkPage(c)
+					}
+					if showPodDensity(c) {
+						return showPodDensityPage(c)
 					}
 					return showHostnamePage(c)
 				})
@@ -2343,6 +2346,15 @@ func addNetworkPanel(c *Console) error {
 	return nil
 }
 
+func showPodDensity(c *Console) bool {
+	mode := c.config.Install.Mode
+	return mode == config.ModeCreate || mode == config.ModeJoin
+}
+
+func showPodDensityPage(c *Console) error {
+	return showNext(c, clusterMaxPodsPanel, clusterNetworkNotePanel, clusterNetworkValidatorPanel, clusterNodeCIDRMaskPanel)
+}
+
 func showClusterNetworkPage(c *Console) error {
 	return showNext(
 		c,
@@ -2360,6 +2372,8 @@ func addClusterNetworkPanel(c *Console) error {
 			clusterPodCIDRPanel,
 			clusterServiceCIDRPanel,
 			clusterDNSPanel,
+			clusterNodeCIDRMaskPanel,
+			clusterMaxPodsPanel,
 			clusterNetworkNotePanel,
 			clusterNetworkValidatorPanel)
 	}
@@ -2370,6 +2384,7 @@ func addClusterNetworkPanel(c *Console) error {
 		c.config.ClusterPodCIDR = ""
 		c.config.ClusterServiceCIDR = ""
 		c.config.ClusterDNS = ""
+		c.config.NodeCIDRMaskSize, c.config.MaxPods = 0, 0
 		closePage()
 		return showNetworkPage(c)
 	}
@@ -2461,6 +2476,70 @@ func addClusterNetworkPanel(c *Console) error {
 		return nil
 	}
 
+	// set up the per-node pod CIDR prefix input panel
+	nodeCIDRMaskInput, err := widgets.NewInput(
+		c.Gui,
+		clusterNodeCIDRMaskPanel,
+		clusterNodeCIDRMaskLabel,
+		false)
+	if err != nil {
+		return err
+	}
+	nodeCIDRMaskInput.PreShow = func() error {
+		c.Cursor = true
+		nodeCIDRMaskInput.Value = ""
+		if c.config.NodeCIDRMaskSize != 0 {
+			nodeCIDRMaskInput.Value = strconv.Itoa(c.config.NodeCIDRMaskSize)
+		}
+		if err := c.setContentByName(titlePanel, "Configure pod capacity"); err != nil {
+			return err
+		}
+		if err := c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
+			return err
+		}
+		note := "Leave blank for defaults. A shorter prefix allocates more addresses per node but fits fewer nodes in the same pod CIDR."
+		if c.config.Install.Mode == config.ModeJoin {
+			note = clusterJoinDensityNote
+		}
+		if c.config.Install.IsDualStackEnabled() {
+			note = "IPv4 node prefix only; IPv6 stays /64. Max pods applies to both families. Leave blank for defaults."
+			if c.config.Install.Mode == config.ModeJoin {
+				note = "Enter the existing IPv4 node prefix. IPv6 stays /64. Local checks do not verify the cluster prefix."
+			}
+		}
+		return c.setContentByName(clusterNetworkNotePanel, note)
+	}
+
+	// set up the max pods per node input panel
+	maxPodsInput, err := widgets.NewInput(
+		c.Gui,
+		clusterMaxPodsPanel,
+		clusterMaxPodsLabel,
+		false)
+	if err != nil {
+		return err
+	}
+	maxPodsInput.PreShow = func() error {
+		c.Cursor = true
+		maxPodsInput.Value = ""
+		if c.config.MaxPods != 0 {
+			maxPodsInput.Value = strconv.Itoa(c.config.MaxPods)
+		}
+		return nil
+	}
+
+	parseDensityInput := func(s string) (int, error) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, fmt.Errorf("enter a whole number or leave blank")
+		}
+		return n, nil
+	}
+
 	// define input confirm actions
 	podCIDRConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
 		podCIDR, err := podCIDRInput.GetData()
@@ -2528,6 +2607,49 @@ func addClusterNetworkPanel(c *Console) error {
 		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
 			return err
 		}
+		if !showPodDensity(c) {
+			return nextPage()
+		}
+		closePage()
+		return showPodDensityPage(c)
+	}
+
+	nodeCIDRMaskConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
+		raw, err := nodeCIDRMaskInput.GetData()
+		if err != nil {
+			return err
+		}
+		n, err := parseDensityInput(raw)
+		if err == nil {
+			err = config.ValidateNodeCIDRMaskSize(n)
+		}
+		if err != nil {
+			return c.setContentByName(clusterNetworkValidatorPanel, fmt.Sprintf("Invalid per-node prefix: %s", err))
+		}
+		c.config.NodeCIDRMaskSize = n
+		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
+			return err
+		}
+		return showNext(c, clusterMaxPodsPanel)
+	}
+
+	maxPodsConfirm := func(_ *gocui.Gui, _ *gocui.View) error {
+		raw, err := maxPodsInput.GetData()
+		if err != nil {
+			return err
+		}
+		n, err := parseDensityInput(raw)
+		if err != nil {
+			return c.setContentByName(clusterNetworkValidatorPanel, fmt.Sprintf("Invalid max pods: %s", err))
+		}
+		c.config.MaxPods = n
+		// cross-field capacity + consistency validation against the pod CIDR pool
+		if err = c.config.ValidateClusterNetworking(); err != nil {
+			return c.setContentByName(clusterNetworkValidatorPanel, err.Error())
+		}
+		if err = c.setContentByName(clusterNetworkValidatorPanel, ""); err != nil {
+			return err
+		}
 		return nextPage()
 	}
 
@@ -2562,6 +2684,34 @@ func addClusterNetworkPanel(c *Console) error {
 	}
 	setLocation(dnsInput, 3)
 	c.AddElement(clusterDNSPanel, dnsInput)
+
+	backFromDensity := func(g *gocui.Gui, v *gocui.View) error {
+		if c.config.Install.Mode == config.ModeJoin {
+			return prevPage(g, v)
+		}
+		closePage()
+		return showClusterNetworkPage(c)
+	}
+	densityLocation := createVerticalLocator(c)
+	nodeCIDRMaskInput.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
+		gocui.KeyEsc:       backFromDensity,
+		gocui.KeyArrowUp:   backFromDensity,
+		gocui.KeyArrowDown: nodeCIDRMaskConfirm,
+		gocui.KeyEnter:     nodeCIDRMaskConfirm,
+	}
+	densityLocation(nodeCIDRMaskInput, 3)
+	c.AddElement(clusterNodeCIDRMaskPanel, nodeCIDRMaskInput)
+
+	maxPodsInput.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
+		gocui.KeyEsc: backFromDensity,
+		gocui.KeyArrowUp: func(_ *gocui.Gui, _ *gocui.View) error {
+			return showNext(c, clusterNodeCIDRMaskPanel)
+		},
+		gocui.KeyArrowDown: maxPodsConfirm,
+		gocui.KeyEnter:     maxPodsConfirm,
+	}
+	densityLocation(maxPodsInput, 3)
+	c.AddElement(clusterMaxPodsPanel, maxPodsInput)
 
 	// set up notes panels
 	notePanel := widgets.NewPanel(c.Gui, clusterNetworkNotePanel)
@@ -2831,6 +2981,9 @@ func addConfirmInstallPanel(c *Console) error {
 			options += "disable SSH password auth: yes\n"
 		}
 		options += string(installBytes)
+		if warning := c.config.PodDensityWarning(); warning != "" {
+			options += "\n" + warning + "\n"
+		}
 		logrus.Debug("cfm cfg: ", fmt.Sprintf("%+v", c.config.Install))
 		if !c.config.Install.Silent {
 			if alreadyInstalled {
@@ -3069,6 +3222,11 @@ func addInstallPanel(c *Console) error {
 				logrus.Error(msg)
 				printToPanel(c.Gui, msg, installPanel)
 				return
+			}
+
+			// Unacknowledged preflight warnings can halt automatic installs.
+			if warning := c.config.PodDensityWarning(); warning != "" {
+				logrus.Warn(warning)
 			}
 
 			webhooks, err := PrepareWebhooks(c.config.Webhooks, getWebhookContext(c.config))

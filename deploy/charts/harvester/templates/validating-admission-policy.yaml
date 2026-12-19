@@ -36,6 +36,14 @@ spec:
   - name: oldClusterDNS
     expression: "'clusterDNS' in oldObject.spec.values.promote ? oldObject.spec.values.promote.clusterDNS : ''"
   validations:
+  - expression: >-
+      has(dyn(object.spec.values).promote) &&
+      (has(dyn(oldObject.spec.values).promote.nodeCIDRMaskSize) && dyn(oldObject.spec.values).promote.nodeCIDRMaskSize != null
+        ? dyn(oldObject.spec.values).promote.nodeCIDRMaskSize : 24) ==
+      (has(dyn(object.spec.values).promote.nodeCIDRMaskSize) && dyn(object.spec.values).promote.nodeCIDRMaskSize != null
+        ? dyn(object.spec.values).promote.nodeCIDRMaskSize : 24)
+    message: 'The per-node pod CIDR prefix is immutable.'
+    reason: Invalid
   - expression: |-
       (variables.oldPodCIDR == "" || variables.newPodCIDR == variables.oldPodCIDR) &&
       (variables.oldServiceCIDR == "" || variables.newServiceCIDR == variables.oldServiceCIDR )&&

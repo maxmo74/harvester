@@ -452,6 +452,10 @@ func commonCheck(cfg *config.HarvesterConfig) error {
 		}
 	}
 
+	// Address safety is a configuration invariant, not an optional hardware check.
+	if err := cfg.ValidateClusterNetworking(); err != nil {
+		return err
+	}
 	return checkPersistentStatePaths(cfg.OS.PersistentStatePaths)
 }
 

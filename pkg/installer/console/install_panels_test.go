@@ -9,6 +9,33 @@ import (
 	"github.com/harvester/harvester/pkg/installer/widgets"
 )
 
+func TestPodDensityPageAndAutomaticValidation(t *testing.T) {
+	for _, mode := range []string{config.ModeCreate, config.ModeJoin} {
+		cfg := config.NewHarvesterConfig()
+		cfg.Install.Mode = mode
+		cfg.Install.Automatic, cfg.SkipChecks = true, true
+		cfg.Install.ISOURL, cfg.Token, cfg.Password = "local", "test", "test"
+		if mode == config.ModeJoin {
+			cfg.ServerURL = "https://192.0.2.1"
+		}
+		c := &Console{config: cfg}
+		assert.True(t, showPodDensity(c))
+		cfg.MaxPods = 500
+		assert.ErrorContains(t, commonCheck(cfg), "/24 budget")
+		cfg.NodeCIDRMaskSize = 22
+		assert.NoError(t, commonCheck(cfg))
+		cfg.Install.IPFamilies = []string{config.IPFamilyIPv4, config.IPFamilyIPv6}
+		assert.True(t, showPodDensity(c))
+		assert.NoError(t, commonCheck(cfg))
+		cfg.ClusterPodCIDR = config.DefaultPodCIDR
+		assert.ErrorContains(t, commonCheck(cfg), "requires both")
+		cfg.ClusterPodCIDR = config.DefaultDualStackPodCIDR
+		assert.NoError(t, commonCheck(cfg))
+		cfg.NodeCIDRMaskSize, cfg.MaxPods = 0, 0
+		assert.NoError(t, commonCheck(cfg))
+	}
+}
+
 func TestDiskPageVisiblePanels(t *testing.T) {
 	testCases := []struct {
 		name      string

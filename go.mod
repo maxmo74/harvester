@@ -67,6 +67,7 @@ require (
 	github.com/emicklei/go-restful/v3 v3.13.0
 	github.com/go-errors/errors v1.4.2
 	github.com/gobuffalo/flect v1.0.3
+	github.com/google/cel-go v0.30.0
 	github.com/gorilla/mux v1.8.1
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/guonaihong/gout v0.1.3
@@ -241,7 +242,6 @@ require (
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/gomodule/redigo v2.0.0+incompatible // indirect
 	github.com/google/btree v1.1.3 // indirect
-	github.com/google/cel-go v0.30.0 // indirect
 	github.com/google/gnostic-models v0.7.1 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/go-containerregistry v0.20.2 // indirect
